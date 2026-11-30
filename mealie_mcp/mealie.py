@@ -107,6 +107,15 @@ class Mealie:
         """Used only by undo, to go back to "no photo"; the removed photo is kept on the timeline first."""
         await self._request("DELETE", f"/api/recipes/{slug}/image")
 
+    async def upload_asset(self, slug: str, name: str, extension: str, data: bytes) -> dict[str, Any]:
+        """Mealie stores the file as <slugified name>.<extension> (overwriting one of that name) and appends it to
+        the recipe's asset list."""
+        return await self._request(
+            "POST", f"/api/recipes/{slug}/assets",
+            files={"file": (f"upload.{extension}", data, "application/octet-stream")},
+            data={"name": name, "icon": "mdi-file-image", "extension": extension},
+        )
+
     # --- timeline -----------------------------------------------------------------------------
 
     async def timeline(self, recipe_id: str, subject: str, message: str) -> dict[str, Any]:

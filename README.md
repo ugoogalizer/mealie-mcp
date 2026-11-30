@@ -9,8 +9,8 @@ Not affiliated with the Mealie project.
 
 ## Tools
 
-The tool list is the security boundary: there is no delete tool (a photo is only removed by undoing the change that
-added it, and is kept on the timeline) and no general-purpose HTTP or admin tool.
+The tool list is the security boundary: nothing can be permanently deleted (removed photos stay recoverable with
+`undo_change`; there is no recipe, food or unit delete) and there is no general-purpose HTTP or admin tool.
 
 | Tool | Does |
 |---|---|
@@ -23,6 +23,9 @@ added it, and is kept on the timeline) and no general-purpose HTTP or admin tool
 | `create_recipe` | New recipe: structured ingredients (quantity, unit, food, note, section), steps linked to their ingredients, times, notes, tags |
 | `update_recipe` | Edit a recipe in place |
 | `copy_recipe` | Duplicate a recipe under a new name (for a separate variant) |
+| `add_recipe_photo` | Add an extra photo (a recipe asset) that Mealie downloads from a URL; returns an embed snippet for a step |
+| `update_recipe_photo` | Rename an extra photo and/or replace its image |
+| `remove_recipe_photo` | Remove an extra photo from the recipe (the file stays, so undo works) |
 | `find_photo_on_page` | A recipe page's main photo, found by Mealie's own importer (nothing saved) |
 | `set_recipe_image_from_url` | Mealie downloads an image and makes it the recipe's photo |
 | `undo_change` | Reverse one change from the history, exactly (text and photo) |
@@ -41,6 +44,16 @@ editing keeps those links for every ingredient whose `id` is passed back.
 ones go through `create_category`, which asks the model to check with the user before adding a singular/plural
 twin of an existing one; `rename_category` does the same check. With `REQUIRE_CATEGORY=true`, every recipe needs at least one: creating without one or
 removing the last one is refused, and editing a recipe without one returns a reminder.
+
+**Extra photos.** Mealie has one main photo per recipe; further photos are stored as recipe assets, which Mealie
+shows as a list of attachments (an image appears inside a step only if its `<img>` snippet is in the step's text).
+Mealie downloads the image, as for the main photo (this server has no internet access of its own). Mealie can only
+download into a recipe's main photo, so the server borrows it for a moment: it keeps the current main photo, has
+Mealie download the new image there, copies it into an asset, and puts the previous main photo back (or removes
+the borrowed one); if that fails, the old main photo is kept on the timeline for `undo_change`. Images are stored
+as WebP, as Mealie stores main photos. Every new image gets a fresh file name and removal only drops it from the
+recipe's list (as Mealie's own UI does), so no file is ever overwritten or deleted and
+`undo_change` restores any change exactly.
 
 **House guide.** The household's own conventions (naming, measures, what categories and tags mean, which tags to
 use) are not in this code. Put them in a text file and point `HOUSE_GUIDE_FILE` at it: it is appended to the

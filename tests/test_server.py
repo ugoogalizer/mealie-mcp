@@ -11,6 +11,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.testclient import TestClient
 
+import re
+
 from mealie_mcp.access import AccessJWTMiddleware
 from mealie_mcp.mealie import Mealie
 from mealie_mcp.server import Recipes, build_server
@@ -55,6 +57,8 @@ class FakeMealie:
         self.event_photos: dict[str, bytes] = {}
         self.calls: list[tuple[str, str, object]] = []
         self.timeline_fails = False
+        self.image_put_fails = False
+        self.asset_files: dict[tuple[str, str], bytes] = {}
         self.reject_id_filter = False
         self.ticks = 0
 
@@ -141,12 +145,22 @@ class FakeMealie:
             slug = body["name"].lower().replace(" ", "-")
             self.recipes[slug] = {**src, "id": f"r-{slug}", "slug": slug, "name": body["name"], "userId": ME["id"]}
             return httpx.Response(201, json=self.recipes[slug])
+        if path.endswith("/assets") and method == "POST":
+            slug = path.split("/")[3]
+            field = lambda k: re.search(rb'name="%s"\r\n\r\n([^\r]*)' % k.encode(), request.content).group(1).decode()
+            asset = {"name": field("name"), "icon": field("icon"), "fileName": f"{field('name')}.{field('extension')}"}
+            self.asset_files[(self.recipes[slug]["id"], asset["fileName"])] = _upload(request)
+            self.recipes[slug].setdefault("assets", []).append(asset)
+            self._touch(slug)
+            return httpx.Response(200, json=asset)
         if path.endswith("/image") and method == "DELETE":
             slug = path.split("/")[3]
             self.photos.pop(self.recipes[slug]["id"], None)
             self.recipes[slug]["image"] = None
             self._touch(slug)
             return httpx.Response(200, json={})
+        if path.endswith("/image") and method == "PUT" and self.image_put_fails:
+            return httpx.Response(500, json={"detail": "disk full"})
         if path.endswith("/image"):
             slug = path.split("/")[3]
             rid = self.recipes[slug]["id"]
@@ -231,6 +245,7 @@ async def test_tool_list_has_no_delete(server):
     assert names == {
         "search_recipes", "get_recipe", "match_ingredients", "get_house_guide", "list_categories", "list_tags",
         "get_recipe_history", "rename_category", "rename_tag",
+        "add_recipe_photo", "update_recipe_photo", "remove_recipe_photo",
         "find_photo_on_page", "create_recipe", "copy_recipe", "create_category",
         "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
     }
@@ -336,6 +351,78 @@ async def test_rename_category_and_tag(server, fake):
     assert out == {"renamed": True, "was": "Dinner", "tag": "Weeknight",
                    "note": "Every recipe with this tag now shows the new name. To undo, rename it back."}
     assert payload(await call(server, "list_tags", {})) == ["Weeknight"]
+
+
+async def test_extra_photos_add_update_remove_and_undo(server, fake):
+    out = payload(await call(server, "add_recipe_photo", {
+        "slug": "lasagne", "image_url": "https://img.example/plated.jpg", "name": "Plated"}))
+    plated = fake.recipes["lasagne"]["assets"][0]
+    assert plated["name"] == "Plated" and re.fullmatch(r"photo-[0-9a-f]{12}\.webp", plated["fileName"])
+    assert fake.asset_files[("r-lasagne", plated["fileName"])] == NEW_PHOTO  # what Mealie downloaded
+    assert fake.photos["r-lasagne"] == OLD_PHOTO  # the borrowed main photo was put back
+    assert ("POST", "/api/recipes/lasagne/image", {"url": "https://img.example/plated.jpg"}) in fake.calls
+    path = f"/api/media/recipes/r-lasagne/assets/{plated['fileName']}"
+    assert out["added_photo"] == {"name": "Plated", "url": "https://mealie.example" + path,
+                                  "embed": f'<img src="{path}" alt="Plated" width="100%">'}
+    assert [p["name"] for p in out["extra_photos"]] == ["Plated"] and "warnings" not in out
+
+    await call(server, "add_recipe_photo", {"slug": "lasagne", "image_url": "https://img.example/step.png", "name": "Layering"})
+    out = payload(await call(server, "update_recipe_photo", {
+        "slug": "lasagne", "photo": "plated", "new_name": "Served", "image_url": "https://img.example/step.png"}))
+    assets = fake.recipes["lasagne"]["assets"]
+    assert [a["name"] for a in assets] == ["Served", "Layering"]  # kept its place
+    assert assets[0]["fileName"] != plated["fileName"]
+    assert ("r-lasagne", plated["fileName"]) in fake.asset_files  # the old file is never overwritten
+
+    with pytest.raises(Exception, match="No extra photos match 'Nope'. This recipe has: 'Served', 'Layering'"):
+        await call(server, "remove_recipe_photo", {"slug": "lasagne", "photo": "Nope"})
+    out = payload(await call(server, "remove_recipe_photo", {"slug": "lasagne", "photo": "Served"}))
+    assert [p["name"] for p in out["extra_photos"]] == ["Layering"]
+
+    history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
+    assert history[0]["summary"] == "Removed the photo 'Served'"
+    assert history[0]["replaced"] == {"extra_photos": ["Served", "Layering"]}
+    recipe = payload(await call(server, "get_recipe", {"slug": "lasagne"}))
+    await call(server, "undo_change", {"slug": "lasagne", "event_id": history[0]["event_id"], "version": recipe["version"]})
+    assert [a["name"] for a in fake.recipes["lasagne"]["assets"]] == ["Served", "Layering"]
+    # Undo the replace: the original "Plated" image comes back.
+    recipe = payload(await call(server, "get_recipe", {"slug": "lasagne"}))
+    history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
+    replace = next(h for h in history if h["summary"].startswith("Renamed and replaced"))
+    await call(server, "undo_change", {"slug": "lasagne", "event_id": replace["event_id"], "version": recipe["version"]})
+    assert fake.recipes["lasagne"]["assets"][0] == plated
+    # Undoing the first add leaves no extra photos.
+    recipe = payload(await call(server, "get_recipe", {"slug": "lasagne"}))
+    first = payload(await call(server, "get_recipe_history", {"slug": "lasagne", "limit": 20}))[-1]
+    assert first["summary"] == "Added the photo 'Plated'" and first["replaced"] == {"extra_photos": []}
+    assert fake.photos["r-lasagne"] == OLD_PHOTO
+
+
+async def test_extra_photo_on_a_recipe_without_main_photo_leaves_none(server, fake):
+    fake.recipes["lasagne"]["image"] = None
+    fake.photos.pop("r-lasagne")
+    await call(server, "add_recipe_photo", {"slug": "lasagne", "image_url": "https://img.example/a.jpg", "name": "A"})
+    assert fake.recipes["lasagne"]["image"] is None and "r-lasagne" not in fake.photos
+    assert len(fake.recipes["lasagne"]["assets"]) == 1
+
+
+async def test_extra_photo_when_main_photo_cant_be_put_back(server, fake):
+    fake.image_put_fails = True
+    out = payload(await call(server, "add_recipe_photo", {"slug": "lasagne", "image_url": "https://img.example/a.jpg", "name": "A"}))
+    assert "main photo couldn't be put back" in out["warnings"][0]
+    assert len(fake.recipes["lasagne"]["assets"]) == 1  # the extra photo was still added
+    history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
+    mistake = next(h for h in history if h["summary"].startswith("Main photo changed by mistake"))
+    fake.image_put_fails = False
+    recipe = payload(await call(server, "get_recipe", {"slug": "lasagne"}))
+    await call(server, "undo_change", {"slug": "lasagne", "event_id": mistake["event_id"], "version": recipe["version"]})
+    assert fake.photos["r-lasagne"] == OLD_PHOTO
+
+
+async def test_extra_photo_only_from_web_links(server, fake):
+    with pytest.raises(Exception, match="http or https"):
+        await call(server, "add_recipe_photo", {"slug": "lasagne", "image_url": "file:///etc/passwd", "name": "x"})
+    assert not [c for c in fake.calls if c[0] != "GET"]
 
 
 async def test_house_guide(server, guide):
