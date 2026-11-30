@@ -1,0 +1,5 @@
+# Top-level dependencies (as at 20261129, https://pypi.org). requirements.txt is the full pinned set,
+# regenerated from this file with: pip install -r requirements.in && pip freeze > requirements.txt
+mcp==2.3.0  # 2.3.0 as at 20261129 https://pypi.org/project/mcp/
+httpx==0.28.1  # 0.28.1; 0.29.0 (2026-11-26) skipped until it has aged a little
+pyjwt[crypto]==2.15.1  # 2.15.1 as at 20261129 https://pypi.org/project/PyJWT/
