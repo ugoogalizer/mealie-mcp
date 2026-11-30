@@ -76,6 +76,7 @@ class Mealie:
         for tag in data.get("items", []):
             if tag["name"].casefold() == name.casefold():
                 return tag
+        self._cache.pop("/api/organizers/tags", None)
         return await self._request("POST", "/api/organizers/tags", json={"name": name})
 
     # --- images -------------------------------------------------------------------------------
@@ -182,6 +183,14 @@ class Mealie:
     async def create_category(self, name: str) -> dict[str, Any]:
         self._cache.pop("/api/organizers/categories", None)
         return await self._request("POST", "/api/organizers/categories", json={"name": name})
+
+    async def tags(self) -> list[dict[str, Any]]:
+        return await self._all("/api/organizers/tags")
+
+    async def rename_organizer(self, kind: str, item_id: str, name: str) -> dict[str, Any]:
+        """Rename a category or tag (kind "categories" / "tags"); recipes refer to it by id, so they all follow."""
+        self._cache.pop(f"/api/organizers/{kind}", None)
+        return await self._request("PUT", f"/api/organizers/{kind}/{item_id}", json={"name": name})
 
     async def create_unit(self, body: dict[str, Any]) -> dict[str, Any]:
         self._cache.pop("/api/units", None)

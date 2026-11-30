@@ -46,7 +46,8 @@ Before saving, call match_ingredients with every unit and food:
 Instructions: one step each, listing the positions (1 = first ingredient) of the ingredients it uses.
 
 Categories and tags: prefer the household's existing ones (list_categories; tags on similar recipes). When
-nothing fits, propose a new one; create a category with create_category only after the user agrees.
+nothing fits, propose a new one; create a category with create_category only after the user agrees. Rename a
+category or tag (rename_category, rename_tag) only when the user asks or agrees: it changes every recipe using it.
 
 Editing: before update_recipe, show the user exactly what will change and wait for their go-ahead. Pass the
 version from your latest get_recipe; if the recipe changed since, read it again. To keep a step's links
@@ -513,6 +514,11 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         return sorted(c["name"] for c in await mealie.categories())
 
     @server.tool(annotations=read_only)
+    async def list_tags() -> list[str]:
+        """All recipe tags."""
+        return sorted(t["name"] for t in await mealie.tags())
+
+    @server.tool(annotations=read_only)
     async def get_recipe_history(slug: str, limit: int = 10) -> list[dict[str, Any]]:
         """Changes Claude made to this recipe, newest first, with what each one replaced. Use the event_id
         with undo_change."""
@@ -720,6 +726,44 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
             )
         category = await mealie.create_category(name.strip())
         return {"created_category": category.get("name")}
+
+    async def rename(kind: str, label: str, items: list[dict[str, Any]], name: str, new_name: str,
+                     user_confirmed_similar: bool) -> dict[str, Any]:
+        new_name = new_name.strip()
+        if not new_name:
+            raise MealieError("new_name is empty.")
+        current = next((i for i in items if norm(i["name"]) == norm(name)), None)
+        if current is None:
+            raise MealieError(f"No {label} named '{name}'. Existing: {', '.join(sorted(i['name'] for i in items))}.")
+        others = [i for i in items if i["id"] != current["id"]]
+        if hit := next((i for i in others if norm(i["name"]) == norm(new_name)), None):
+            raise MealieError(
+                f"A {label} named '{hit['name']}' already exists; renaming can't merge two. To combine them, move "
+                f"each recipe to '{hit['name']}' with update_recipe (ask the user first)."
+            )
+        similar = next((i for i in others if _singular(i["name"]) == _singular(new_name)), None)
+        if similar and not user_confirmed_similar:
+            raise MealieError(
+                f"'{new_name}' looks like the existing {label} '{similar['name']}' (singular/plural). Ask the user; only "
+                f"if they want both, call again with user_confirmed_similar=true."
+            )
+        if current["name"] == new_name:
+            return {"renamed": False, label: new_name}
+        out = await mealie.rename_organizer(kind, current["id"], new_name)
+        return {"renamed": True, "was": current["name"], label: out.get("name", new_name),
+                "note": f"Every recipe with this {label} now shows the new name. To undo, rename it back."}
+
+    @server.tool(annotations=changes)
+    async def rename_category(name: str, new_name: str, user_confirmed_similar: bool = False) -> dict[str, Any]:
+        """Rename a recipe category, e.g. "Desserts" -> "Dessert". Every recipe in it follows (they keep the
+        category). Only when the user asks or agrees. Can't merge into another existing category."""
+        return await rename("categories", "category", await mealie.categories(), name, new_name, user_confirmed_similar)
+
+    @server.tool(annotations=changes)
+    async def rename_tag(name: str, new_name: str, user_confirmed_similar: bool = False) -> dict[str, Any]:
+        """Rename a tag, e.g. "Slowcooker" -> "Slow Cooker". Every recipe with it follows. Only when the user asks
+        or agrees. Can't merge into another existing tag."""
+        return await rename("tags", "tag", await mealie.tags(), name, new_name, user_confirmed_similar)
 
     @server.tool(annotations=adds)
     async def create_unit(name: str, abbreviation: str | None = None, plural_name: str | None = None,

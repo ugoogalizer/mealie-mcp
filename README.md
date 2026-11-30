@@ -18,7 +18,7 @@ added it, and is kept on the timeline) and no general-purpose HTTP or admin tool
 | `get_recipe` | One recipe in full: ingredients with ids, steps with the ingredients they use, and the `version` needed to edit |
 | `match_ingredients` | Check food and unit names against Mealie; exact match or close candidates |
 | `get_house_guide` | The household's conventions (from `HOUSE_GUIDE_FILE`) |
-| `list_categories` | The recipe categories (types of dish) |
+| `list_categories` / `list_tags` | The recipe categories / tags |
 | `get_recipe_history` | Changes Claude made to a recipe, with what each one replaced |
 | `create_recipe` | New recipe: structured ingredients (quantity, unit, food, note, section), steps linked to their ingredients, times, notes, tags |
 | `update_recipe` | Edit a recipe in place |
@@ -27,6 +27,7 @@ added it, and is kept on the timeline) and no general-purpose HTTP or admin tool
 | `set_recipe_image_from_url` | Mealie downloads an image and makes it the recipe's photo |
 | `undo_change` | Reverse one change from the history, exactly (text and photo) |
 | `create_category` | Add a recipe category (meant to need the user's agreement) |
+| `rename_category` / `rename_tag` | Rename one; every recipe using it follows. Refuses to merge into an existing one |
 | `create_food` | Add a food |
 | `update_food` | Rename a food or add aliases; a renamed food keeps its old name as an alias |
 | `create_unit` | Add a unit (meant to need the user's approval: set it to "Needs approval" in the client) |
@@ -38,7 +39,7 @@ editing keeps those links for every ingredient whose `id` is passed back.
 
 **Categories.** Only existing categories are accepted (unknown names are refused, listing the existing ones); new
 ones go through `create_category`, which asks the model to check with the user before adding a singular/plural
-twin of an existing one. With `REQUIRE_CATEGORY=true`, every recipe needs at least one: creating without one or
+twin of an existing one; `rename_category` does the same check. With `REQUIRE_CATEGORY=true`, every recipe needs at least one: creating without one or
 removing the last one is refused, and editing a recipe without one returns a reminder.
 
 **House guide.** The household's own conventions (naming, measures, what categories and tags mean, which tags to

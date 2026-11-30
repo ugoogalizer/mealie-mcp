@@ -99,6 +99,11 @@ class FakeMealie:
                 self.categories.append(cat)
                 return httpx.Response(201, json=cat)
             return httpx.Response(200, json={"items": self.categories})
+        for kind, items in (("categories", self.categories), ("tags", self.tags)):
+            if path.startswith(f"/api/organizers/{kind}/") and method == "PUT":
+                item = next(i for i in items if i["id"] == path.rsplit("/", 1)[1])
+                item.update(name=body["name"], slug=body["name"].lower().replace(" ", "-"))
+                return httpx.Response(200, json=item)
         if path == "/api/organizers/tags" and method == "GET":
             return httpx.Response(200, json={"items": self.tags})
         if path == "/api/organizers/tags" and method == "POST":
@@ -224,7 +229,8 @@ def claude_events(fake):
 async def test_tool_list_has_no_delete(server):
     names = {t.name for t in await server.list_tools()}
     assert names == {
-        "search_recipes", "get_recipe", "match_ingredients", "get_house_guide", "list_categories", "get_recipe_history",
+        "search_recipes", "get_recipe", "match_ingredients", "get_house_guide", "list_categories", "list_tags",
+        "get_recipe_history", "rename_category", "rename_tag",
         "find_photo_on_page", "create_recipe", "copy_recipe", "create_category",
         "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
     }
@@ -307,6 +313,29 @@ async def test_update_categories_and_warn_when_missing(server, fake):
     assert out["categories"] == ["Pasta", "Dinner"] and "warnings" not in out
     history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
     assert history[0]["replaced"] == {"categories": []}
+
+
+async def test_rename_category_and_tag(server, fake):
+    fake.recipes["lasagne"]["recipeCategory"] = [fake.categories[1]]  # Desserts, by reference
+    out = payload(await call(server, "rename_category", {"name": "desserts", "new_name": "Dessert"}))
+    assert out["renamed"] and out["was"] == "Desserts" and out["category"] == "Dessert"
+    assert "Dessert" in payload(await call(server, "list_categories", {}))  # cache invalidated
+    assert payload(await call(server, "get_recipe", {"slug": "lasagne"}))["categories"] == ["Dessert"]
+    with pytest.raises(Exception, match="already exists; renaming can't merge"):
+        await call(server, "rename_category", {"name": "Lunch", "new_name": "dinner"})
+    with pytest.raises(Exception, match="No category named 'Mains'. Existing: Breakfast"):
+        await call(server, "rename_category", {"name": "Mains", "new_name": "Main"})
+    with pytest.raises(Exception, match="looks like the existing category 'Pasta'"):
+        await call(server, "rename_category", {"name": "Lunch", "new_name": "Pastas"})
+    assert payload(await call(server, "rename_category", {"name": "Lunch", "new_name": "Pastas",
+                                                          "user_confirmed_similar": True}))["renamed"]
+    # Changing only the case of its own name is fine.
+    assert payload(await call(server, "rename_category", {"name": "Low FODMAP", "new_name": "Low Fodmap"}))["renamed"]
+
+    out = payload(await call(server, "rename_tag", {"name": "dinner", "new_name": "Weeknight"}))
+    assert out == {"renamed": True, "was": "Dinner", "tag": "Weeknight",
+                   "note": "Every recipe with this tag now shows the new name. To undo, rename it back."}
+    assert payload(await call(server, "list_tags", {})) == ["Weeknight"]
 
 
 async def test_house_guide(server, guide):
