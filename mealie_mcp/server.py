@@ -125,6 +125,15 @@ def _find_image(obj: Any, depth: int = 0) -> str | None:
     return next((u for c in children if isinstance(c, (dict, list)) and (u := _find_image(c, depth + 1))), None)
 
 
+def _renamed(result: dict[str, Any], old_slug: str) -> None:
+    """Mealie gives a renamed recipe a new slug (its address); the old one stops working at once."""
+    if result["slug"] != old_slug:
+        result.setdefault("warnings", []).append(
+            f"The recipe's address changed from '{old_slug}' to '{result['slug']}' (it was renamed). "
+            f"Use '{result['slug']}' from now on; the new link is {result['url']}."
+        )
+
+
 def _version(r: dict[str, Any]) -> str | None:
     """Mealie's last-modified timestamp, used as an edit precondition."""
     v = r.get("updatedAt") or r.get("dateUpdated")
@@ -442,7 +451,7 @@ def build_server(recipes: Recipes) -> MCPServer:
         with undo_change."""
         recipe = await mealie.get(slug)
         out = []
-        for e in await mealie.timeline_events(recipe["id"], max(1, min(limit, 50)) * 3):
+        for e in await mealie.timeline_events(recipe["id"], recipe["slug"], max(1, min(limit, 50)) * 3):
             if e.get("subject") != SUBJECT:
                 continue
             try:
@@ -520,6 +529,7 @@ def build_server(recipes: Recipes) -> MCPServer:
         result = await recipes.summary(updated)
         if warnings:
             result["warnings"] = warnings
+        _renamed(result, slug)
         await recipes.record(updated, change_summary, before, None, result)
         return result
 
@@ -571,6 +581,7 @@ def build_server(recipes: Recipes) -> MCPServer:
         result = await recipes.summary(updated)
         if warnings:
             result["warnings"] = warnings
+        _renamed(result, slug)
         await recipes.record(updated, f"Undid: {summary.strip()}", new_before, old_photo, result)
         return result
 

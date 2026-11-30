@@ -52,6 +52,7 @@ class FakeMealie:
         self.event_photos: dict[str, bytes] = {}
         self.calls: list[tuple[str, str, object]] = []
         self.timeline_fails = False
+        self.reject_id_filter = False
         self.ticks = 0
 
     def _touch(self, slug):
@@ -102,6 +103,8 @@ class FakeMealie:
                 event = {"id": f"e{len(self.events) + 1}", **body}
                 self.events[event["id"]] = event
                 return httpx.Response(201, json=event)
+            if 'recipeId="' in request.url.params.get("queryFilter", "") and self.reject_id_filter:
+                return httpx.Response(400, json={"detail": "invalid filter"})
             items = sorted(self.events.values(), key=lambda e: e["timestamp"], reverse=True)
             return httpx.Response(200, json={"items": items})
         if path.startswith("/api/recipes/timeline/events/"):
@@ -138,6 +141,10 @@ class FakeMealie:
             if method == "PATCH":
                 self.recipes[slug].update(body)
                 self._touch(slug)
+                if "name" in body:  # Mealie re-slugs a renamed recipe
+                    new = body["name"].lower().replace(" ", "-")
+                    self.recipes[new] = {**self.recipes.pop(slug), "slug": new}
+                    slug = new
             return httpx.Response(200, json=self.recipes[slug])
         return httpx.Response(404)
 
@@ -287,6 +294,19 @@ async def test_update_in_place_records_before_and_undo_restores(server, fake):
     assert undone["instructions"][1]["ingredients"] == [2]  # link restored
     assert fake.recipes["lasagne"]["recipeIngredient"][1]["unit"]["name"] == "cup"
     assert len(claude_events(fake)) == 2 and claude_events(fake)[-1]["eventMessage"].startswith("Undid: Oil")
+
+
+async def test_rename_reports_new_address_and_history_falls_back(server, fake):
+    fake.reject_id_filter = True  # if Mealie rejects our filter, use the one its web page uses
+    out = payload(await call(server, "update_recipe", {
+        "slug": "lasagne", "version": "2026-11-01T10:00:00", "change_summary": "Renamed", "name": "Beef Lasagne",
+    }))
+    assert out["slug"] == "beef-lasagne"
+    assert "changed from 'lasagne' to 'beef-lasagne'" in out["warnings"][0]
+    history = payload(await call(server, "get_recipe_history", {"slug": "beef-lasagne"}))
+    assert history[0]["replaced"] == {"name": "Lasagne"}
+    filters = [c for c in fake.calls if c[1] == "/api/recipes/timeline/events" and c[0] == "GET"]
+    assert len(filters) == 2
 
 
 async def test_update_refused_when_recipe_changed_since_read(server, fake):

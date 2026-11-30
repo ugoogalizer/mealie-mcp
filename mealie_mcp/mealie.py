@@ -121,11 +121,17 @@ class Mealie:
     async def timeline_event(self, event_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/api/recipes/timeline/events/{event_id}")
 
-    async def timeline_events(self, recipe_id: str, limit: int) -> list[dict[str, Any]]:
+    async def timeline_events(self, recipe_id: str, slug: str, limit: int) -> list[dict[str, Any]]:
+        """Newest first. Tries a filter on the recipe id, then the one Mealie's own web page uses (by slug)."""
         params = {"page": 1, "perPage": limit, "orderBy": "timestamp", "orderDirection": "desc"}
-        data = await self._request(
-            "GET", "/api/recipes/timeline/events", params={**params, "queryFilter": f'recipeId="{recipe_id}"'}
-        )
+        try:
+            data = await self._request(
+                "GET", "/api/recipes/timeline/events", params={**params, "queryFilter": f'recipeId="{recipe_id}"'}
+            )
+        except MealieError:
+            data = await self._request(
+                "GET", "/api/recipes/timeline/events", params={**params, "queryFilter": f'recipe.slug="{slug}"'}
+            )
         return [e for e in data.get("items", []) if str(e.get("recipeId")) == str(recipe_id)]
 
     async def set_timeline_image(self, event_id: str, data: bytes) -> None:
