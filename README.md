@@ -17,6 +17,7 @@ added it, and is kept on the timeline) and no general-purpose HTTP or admin tool
 | `search_recipes` | Search by text; returns slug, name, tags and url |
 | `get_recipe` | One recipe in full: ingredients with ids, steps with the ingredients they use, and the `version` needed to edit |
 | `match_ingredients` | Check food and unit names against Mealie; exact match or close candidates |
+| `list_categories` | The recipe categories (types of dish) |
 | `get_recipe_history` | Changes Claude made to a recipe, with what each one replaced |
 | `create_recipe` | New recipe: structured ingredients (quantity, unit, food, note, section), steps linked to their ingredients, times, notes, tags |
 | `update_recipe` | Edit a recipe in place |
@@ -24,6 +25,7 @@ added it, and is kept on the timeline) and no general-purpose HTTP or admin tool
 | `find_photo_on_page` | A recipe page's main photo, found by Mealie's own importer (nothing saved) |
 | `set_recipe_image_from_url` | Mealie downloads an image and makes it the recipe's photo |
 | `undo_change` | Reverse one change from the history, exactly (text and photo) |
+| `create_category` | Add a recipe category (meant to need the user's agreement) |
 | `create_food` | Add a food |
 | `update_food` | Rename a food or add aliases; a renamed food keeps its old name as an alias |
 | `create_unit` | Add a unit (meant to need the user's approval: set it to "Needs approval" in the client) |
@@ -32,6 +34,10 @@ added it, and is kept on the timeline) and no general-purpose HTTP or admin tool
 or alias, ignoring case), so nothing is created by accident; new ones go through `create_food` / `create_unit`.
 A plain string is saved as a text-only ingredient. Steps name the positions of the ingredients they use, and
 editing keeps those links for every ingredient whose `id` is passed back.
+
+**Categories.** Every new recipe needs at least one existing category (the type of dish); unknown names are
+refused, an edit can't remove the last one, and editing a recipe without one returns a reminder to add one. New
+categories go through `create_category`.
 
 **Edits and undo.** Edits change only the fields given (a list replaces that whole list), and are refused if the
 recipe changed since it was read (`version`). Every change Claude makes adds a "Changed by Claude" entry to the

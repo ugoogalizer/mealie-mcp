@@ -176,6 +176,13 @@ class Mealie:
         self._cache.pop("/api/foods", None)
         return await self._request("PUT", f"/api/foods/{food_id}", json=body)
 
+    async def categories(self) -> list[dict[str, Any]]:
+        return await self._all("/api/organizers/categories")
+
+    async def create_category(self, name: str) -> dict[str, Any]:
+        self._cache.pop("/api/organizers/categories", None)
+        return await self._request("POST", "/api/organizers/categories", json={"name": name})
+
     async def create_unit(self, body: dict[str, Any]) -> dict[str, Any]:
         self._cache.pop("/api/units", None)
         return await self._request("POST", "/api/units", json=body)

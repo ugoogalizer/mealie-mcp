@@ -48,6 +48,11 @@ when changing ingredients, pass back the id of each ingredient you keep. Every c
 recipe's timeline: get_recipe_history lists them and undo_change reverses one (show the user what it will
 restore first). Use copy_recipe only when the user wants a separate variant.
 
+Categories: every recipe needs at least one category: the type of dish (e.g. Dinner, Pasta, Desserts).
+Use every existing category that fits (list_categories). Only use a diet category such as Low FODMAP when the
+user says so or the recipe is clearly written for it; ask if unsure. If no existing category fits (e.g. a sauce),
+propose a new one to the user and create it with create_category only after they agree.
+
 Photos: when a recipe comes with a source link (a url, or a link inside a file the user gives you) and has
 no photo, get the page's main photo and set it with set_recipe_image_from_url. Open the link yourself if you
 can (the main photo is usually the page's og:image); if you can't, use find_photo_on_page. Tell the user if
@@ -159,7 +164,7 @@ def _snapshot(current: dict[str, Any], keys: list[str]) -> dict[str, Any]:
         elif k == "recipeInstructions":
             v = [{"text": s.get("text", ""), "title": s.get("title") or "",
                   "ingredientReferences": s.get("ingredientReferences") or []} for s in v or []]
-        elif k == "tags":
+        elif k in ("tags", "recipeCategory"):
             v = [{"id": t.get("id"), "name": t.get("name"), "slug": t.get("slug")} for t in v or []]
         out[k] = v
     return out
@@ -177,6 +182,8 @@ def _readable(before: dict[str, Any]) -> dict[str, Any]:
             out["instructions"] = [s.get("text", "") for s in v]
         elif k == "tags":
             out["tags"] = [t.get("name") for t in v]
+        elif k == "recipeCategory":
+            out["categories"] = [t.get("name") for t in v]
         elif k == "notes":
             out["notes"] = v
         else:
@@ -234,6 +241,7 @@ class Recipes:
                 for n, s in enumerate(r.get("recipeInstructions") or [], 1)
             ],
             "notes": [{"title": n.get("title", ""), "text": n.get("text", "")} for n in r.get("notes") or []],
+            "categories": [c["name"] for c in r.get("recipeCategory") or []],
             "tags": [t["name"] for t in r.get("tags") or []],
             "has_photo": bool(r.get("image")),
             "source_url": r.get("orgURL"),
@@ -282,6 +290,21 @@ class Recipes:
             raise MealieError("Nothing saved. " + "; ".join(parts) + ". Use match_ingredients to check names.")
         return out
 
+    async def categories(self, names: list[str]) -> list[dict[str, Any]]:
+        """Existing categories by name (case-insensitive); unknown names are refused, never created here."""
+        existing = await self.mealie.categories()
+        by_name = {norm(c["name"]): c for c in existing}
+        wanted = [n.strip() for n in names if n.strip()]
+        if not wanted:
+            raise MealieError("Every recipe needs at least one category (the type of dish); see list_categories.")
+        missing = [n for n in wanted if norm(n) not in by_name]
+        if missing:
+            raise MealieError(
+                f"Nothing saved. Categories not in Mealie: {', '.join(missing)}. Existing: "
+                f"{', '.join(sorted(c['name'] for c in existing))}. Use one of those, or ask the user before create_category."
+            )
+        return list({by_name[norm(n)]["id"]: by_name[norm(n)] for n in wanted}.values())
+
     @staticmethod
     def steps(items: list[Step | str], refs: list[str]) -> list[dict[str, Any]]:
         out = []
@@ -315,6 +338,7 @@ class Recipes:
         total_minutes: int | None = None,
         notes: list[Note] | None = None,
         tags: list[str] | None = None,
+        categories: list[str] | None = None,
         source_url: str | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Translate tool arguments into a Mealie PATCH body (arguments left as None are untouched),
@@ -323,6 +347,10 @@ class Recipes:
         warnings: list[str] = []
         if name is not None:
             out["name"] = name
+        if categories is not None:
+            out["recipeCategory"] = await self.categories(categories)
+        elif current is not None and not current.get("recipeCategory"):
+            warnings.append("This recipe has no category. Suggest one or more to the user (list_categories) and set them.")
         if description is not None:
             out["description"] = description
         refs = [i.get("referenceId") for i in (current or {}).get("recipeIngredient") or []]
@@ -426,6 +454,7 @@ def build_server(recipes: Recipes) -> MCPServer:
                 "slug": r["slug"],
                 "name": r.get("name"),
                 "description": (r.get("description") or "")[:200],
+                "categories": [c["name"] for c in r.get("recipeCategory") or []],
                 "tags": [t["name"] for t in r.get("tags", [])],
                 "url": await recipes.url(r["slug"]),
             }
@@ -444,6 +473,11 @@ def build_server(recipes: Recipes) -> MCPServer:
         (either key optional). Each result has the exact match's name, or null plus close candidates."""
         cat = await recipes.catalog()
         return [cat.match(i.get("food"), i.get("unit")) for i in items]
+
+    @server.tool(annotations=read_only)
+    async def list_categories() -> list[str]:
+        """All recipe categories (the types of dish). Every recipe needs at least one."""
+        return sorted(c["name"] for c in await mealie.categories())
 
     @server.tool(annotations=read_only)
     async def get_recipe_history(slug: str, limit: int = 10) -> list[dict[str, Any]]:
@@ -467,6 +501,7 @@ def build_server(recipes: Recipes) -> MCPServer:
     @server.tool(annotations=adds)
     async def create_recipe(
         name: str,
+        categories: list[str],
         ingredients: list[Ingredient | str],
         instructions: list[Step | str],
         description: str = "",
@@ -479,10 +514,11 @@ def build_server(recipes: Recipes) -> MCPServer:
         tags: list[str] | None = None,
         source_url: str | None = None,
     ) -> dict[str, Any]:
-        """Create a new recipe. Every unit and food must already exist (see match_ingredients); a plain string
-        ingredient is saved as text only. Returns the saved recipe with its url."""
+        """Create a new recipe. categories: at least one existing category, the type of dish (list_categories).
+        Every unit and food must already exist (see match_ingredients); a plain string ingredient is saved as text
+        only. Returns the saved recipe with its url."""
         body, _ = await recipes.fields(
-            None, description=description, ingredients=ingredients, instructions=instructions,
+            None, categories=categories, description=description, ingredients=ingredients, instructions=instructions,
             servings=servings, recipe_yield=recipe_yield, prep_minutes=prep_minutes, cook_minutes=cook_minutes,
             total_minutes=total_minutes, notes=notes, tags=tags, source_url=source_url,
         )  # resolved before anything is created, so a missing food or unit leaves nothing behind
@@ -511,16 +547,17 @@ def build_server(recipes: Recipes) -> MCPServer:
         total_minutes: int | None = None,
         notes: list[Note] | None = None,
         tags: list[str] | None = None,
+        categories: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change a recipe in place, after the user has agreed to the change. version: from your latest
         get_recipe. change_summary: one line for the recipe's timeline, e.g. "Halved the chilli". Only the fields
-        given are changed; a list given (ingredients, instructions, notes, tags) replaces the whole list, so send
-        the complete new list. Undo with undo_change."""
+        given are changed; a list given (ingredients, instructions, notes, tags, categories) replaces the whole
+        list, so send the complete new list. Undo with undo_change."""
         current = await recipes.check_version(slug, version)
         body, warnings = await recipes.fields(
             current, name=name, description=description, ingredients=ingredients, instructions=instructions,
             servings=servings, recipe_yield=recipe_yield, prep_minutes=prep_minutes, cook_minutes=cook_minutes,
-            total_minutes=total_minutes, notes=notes, tags=tags,
+            total_minutes=total_minutes, notes=notes, tags=tags, categories=categories,
         )
         if not body:
             raise MealieError("Nothing to change: pass at least one field.")
@@ -633,6 +670,16 @@ def build_server(recipes: Recipes) -> MCPServer:
         food_out = await mealie.update_food(current["id"], body)
         return {"food": food_out.get("name"), "plural_name": food_out.get("pluralName"),
                 "aliases": [a.get("name") for a in food_out.get("aliases") or []], "was": current["name"]}
+
+    @server.tool(annotations=adds)
+    async def create_category(name: str) -> dict[str, Any]:
+        """Add a recipe category (a type of dish, e.g. "Sauces"), shared by every recipe. Only after the user has
+        agreed: categories are a small, deliberate set."""
+        existing = await mealie.categories()
+        if hit := next((c for c in existing if norm(c["name"]) == norm(name)), None):
+            raise MealieError(f"The category '{hit['name']}' already exists.")
+        category = await mealie.create_category(name.strip())
+        return {"created_category": category.get("name")}
 
     @server.tool(annotations=adds)
     async def create_unit(name: str, abbreviation: str | None = None, plural_name: str | None = None,

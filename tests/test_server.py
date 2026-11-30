@@ -25,6 +25,7 @@ class FakeMealie:
             "lasagne": {
                 "id": "r-lasagne", "slug": "lasagne", "name": "Lasagne", "userId": "u-human", "tags": [],
                 "updatedAt": "2026-11-01T10:00:00", "image": "abc",
+                "recipeCategory": [{"id": "c5", "name": "Pasta", "slug": "pasta"}],
                 "recipeIngredient": [
                     {"referenceId": "i-mince", "quantity": 500, "unit": {"id": "un-g", "name": "gram"},
                      "food": {"id": "f-mince", "name": "beef mince"}, "note": "", "display": "500 gram beef mince"},
@@ -37,6 +38,8 @@ class FakeMealie:
         }
         self.photos = {"r-lasagne": OLD_PHOTO}
         self.tags = [{"id": "t1", "name": "Dinner", "slug": "dinner"}]
+        self.categories = [{"id": f"c{n}", "name": c, "slug": c.lower().replace(" ", "-")} for n, c in
+                           enumerate(["Breakfast", "Desserts", "Dinner", "Low FODMAP", "Lunch", "Pasta"])]
         self.foods = [
             {"id": "f-mince", "name": "beef mince", "aliases": [{"name": "ground beef"}]},
             {"id": "f-cream", "name": "cream", "aliases": []},
@@ -90,6 +93,12 @@ class FakeMealie:
             return httpx.Response(201, json=slug)
         if path == "/api/recipes" and method == "GET":
             return httpx.Response(200, json={"items": list(self.recipes.values())})
+        if path == "/api/organizers/categories":
+            if method == "POST":
+                cat = {"id": f"c{len(self.categories)}", "name": body["name"], "slug": body["name"].lower()}
+                self.categories.append(cat)
+                return httpx.Response(201, json=cat)
+            return httpx.Response(200, json={"items": self.categories})
         if path == "/api/organizers/tags" and method == "GET":
             return httpx.Response(200, json={"items": self.tags})
         if path == "/api/organizers/tags" and method == "POST":
@@ -201,8 +210,8 @@ def claude_events(fake):
 async def test_tool_list_has_no_delete(server):
     names = {t.name for t in await server.list_tools()}
     assert names == {
-        "search_recipes", "get_recipe", "match_ingredients", "get_recipe_history", "find_photo_on_page",
-        "create_recipe", "copy_recipe",
+        "search_recipes", "get_recipe", "match_ingredients", "list_categories", "get_recipe_history",
+        "find_photo_on_page", "create_recipe", "copy_recipe", "create_category",
         "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
     }
     assert not [n for n in names if "delete" in n]
@@ -210,7 +219,7 @@ async def test_tool_list_has_no_delete(server):
 
 async def test_create_structured_recipe_with_step_links(server, fake):
     out = payload(await call(server, "create_recipe", {
-        "name": "Pancakes",
+        "name": "Pancakes", "categories": ["breakfast", "Dinner"],
         "ingredients": [
             {"quantity": 2, "unit": "Tbsp", "food": "Olive Oil", "note": "extra virgin"},
             {"quantity": 250, "unit": "g", "food": "ground beef", "section": "Filling"},
@@ -231,6 +240,8 @@ async def test_create_structured_recipe_with_step_links(server, fake):
     assert [r["referenceId"] for r in steps[1]["ingredientReferences"]] == [mince["referenceId"], oil["referenceId"]]
     assert body["prepTime"] == "10 minutes"
     assert [t["name"] for t in body["tags"]] == ["Dinner", "Breakfast"]
+    assert [c["id"] for c in body["recipeCategory"]] == ["c0", "c2"]  # matched ignoring case
+    assert out["categories"] == ["Breakfast", "Dinner"]
     assert out["url"] == "https://mealie.example/g/home/r/pancakes"
     assert out["instructions"][1]["ingredients"] == [2, 1]
     assert out["ingredients"][0]["unit"] == "tablespoon" and out["created_by_me"] is True
@@ -239,10 +250,40 @@ async def test_create_structured_recipe_with_step_links(server, fake):
 async def test_create_refuses_unknown_food_or_unit_and_creates_nothing(server, fake):
     with pytest.raises(Exception, match="units not in Mealie: bunch.*foods not in Mealie: coriander"):
         await call(server, "create_recipe", {
-            "name": "Salsa", "ingredients": [{"quantity": 1, "unit": "bunch", "food": "coriander"}],
+            "name": "Salsa", "categories": ["Dinner"], "ingredients": [{"quantity": 1, "unit": "bunch", "food": "coriander"}],
             "instructions": ["Chop"],
         })
     assert "salsa" not in fake.recipes and not patches(fake)
+
+
+async def test_create_needs_an_existing_category(server, fake):
+    base = {"name": "Chimichurri", "ingredients": ["parsley"], "instructions": ["Chop"]}
+    with pytest.raises(Exception, match="at least one category"):
+        await call(server, "create_recipe", {**base, "categories": []})
+    with pytest.raises(Exception, match="Categories not in Mealie: Sauces. Existing: Breakfast, Desserts"):
+        await call(server, "create_recipe", {**base, "categories": ["Sauces"]})
+    assert "chimichurri" not in fake.recipes
+    assert payload(await call(server, "create_category", {"name": "Sauces"})) == {"created_category": "Sauces"}
+    with pytest.raises(Exception, match="already exists"):
+        await call(server, "create_category", {"name": "sauces"})
+    assert "Sauces" in payload(await call(server, "list_categories", {}))
+    out = payload(await call(server, "create_recipe", {**base, "categories": ["Sauces"]}))
+    assert out["categories"] == ["Sauces"]
+
+
+async def test_update_categories_and_warn_when_missing(server, fake):
+    fake.recipes["lasagne"]["recipeCategory"] = []  # an older recipe without a category
+    out = payload(await call(server, "update_recipe", {
+        "slug": "lasagne", "version": "2026-11-01T10:00:00", "change_summary": "x", "description": "Rich"}))
+    assert any("no category" in w for w in out["warnings"])
+    with pytest.raises(Exception, match="at least one category"):
+        await call(server, "update_recipe", {
+            "slug": "lasagne", "version": out["version"], "change_summary": "x", "categories": []})
+    out = payload(await call(server, "update_recipe", {
+        "slug": "lasagne", "version": out["version"], "change_summary": "Categorised", "categories": ["Pasta", "Dinner"]}))
+    assert out["categories"] == ["Pasta", "Dinner"] and "warnings" not in out
+    history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
+    assert history[0]["replaced"] == {"categories": []}
 
 
 async def test_match_ingredients(server):
