@@ -558,7 +558,8 @@ def build_server(recipes: Recipes) -> MCPServer:
 
     @server.tool(annotations=changes)
     async def undo_change(slug: str, event_id: str, version: str) -> dict[str, Any]:
-        """Reverse one change from get_recipe_history: puts back exactly what it replaced (text and/or photo).
+        """Reverse one change from get_recipe_history: puts back exactly what it replaced (text and/or photo;
+        if there was no photo before, the photo is removed).
         Show the user what will be restored and get their go-ahead first. The undo is itself recorded, so it can
         be undone too."""
         current = await recipes.check_version(slug, version)
@@ -573,9 +574,16 @@ def build_server(recipes: Recipes) -> MCPServer:
             new_before["_photo"] = bool(current.get("image"))
             old_photo = await mealie.recipe_image(current["id"]) if current.get("image") else None
             await mealie.upload_image(slug, photo)
+        elif "_photo" in before and current.get("image"):
+            # There was no photo before that change: remove the current one, keeping it on the new entry.
+            new_before["_photo"] = True
+            old_photo = await mealie.recipe_image(current["id"])
+            if not old_photo:
+                raise MealieError("Can't undo: couldn't read the current photo to keep it before removing it.")
+            await mealie.delete_image(slug)
         elif "_photo" in before:
-            warnings.append("There was no photo before that change; the current photo was left in place.")
-        if not body and not before.get("_photo"):
+            warnings.append("There was no photo before that change, and there is none now.")
+        if not body and "_photo" not in before:
             raise MealieError("Nothing to undo in that entry.")
         updated = await mealie.patch(slug, body) if body else await mealie.get(slug)
         result = await recipes.summary(updated)

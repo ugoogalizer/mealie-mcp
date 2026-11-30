@@ -9,7 +9,8 @@ Not affiliated with the Mealie project.
 
 ## Tools
 
-The tool list is the security boundary: there is no delete and no general-purpose HTTP or admin tool.
+The tool list is the security boundary: there is no delete tool (a photo is only removed by undoing the change that
+added it, and is kept on the timeline) and no general-purpose HTTP or admin tool.
 
 | Tool | Does |
 |---|---|
@@ -35,7 +36,8 @@ editing keeps those links for every ingredient whose `id` is passed back.
 **Edits and undo.** Edits change only the fields given (a list replaces that whole list), and are refused if the
 recipe changed since it was read (`version`). Every change Claude makes adds a "Changed by Claude" entry to the
 recipe's timeline: a one-line summary, then the previous values of what changed as compact JSON, with the previous
-photo attached when the photo changed. `undo_change` restores from that entry and records the undo the same way.
+photo attached when the photo changed. `undo_change` restores from that entry (removing the photo if there was
+none before) and records the undo the same way.
 Changes made directly in Mealie have no such record; keep backups of Mealie. Don't edit these timeline entries.
 
 The server's instructions tell the model to use Australian names and measures, fetch a photo from a recipe's

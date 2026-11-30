@@ -102,6 +102,10 @@ class Mealie:
             files={"image": ("original.webp", data, "image/webp")}, data={"extension": "webp"},
         )
 
+    async def delete_image(self, slug: str) -> None:
+        """Used only by undo, to go back to "no photo"; the removed photo is kept on the timeline first."""
+        await self._request("DELETE", f"/api/recipes/{slug}/image")
+
     # --- timeline -----------------------------------------------------------------------------
 
     async def timeline(self, recipe_id: str, subject: str, message: str) -> dict[str, Any]:

@@ -127,6 +127,12 @@ class FakeMealie:
             slug = body["name"].lower().replace(" ", "-")
             self.recipes[slug] = {**src, "id": f"r-{slug}", "slug": slug, "name": body["name"], "userId": ME["id"]}
             return httpx.Response(201, json=self.recipes[slug])
+        if path.endswith("/image") and method == "DELETE":
+            slug = path.split("/")[3]
+            self.photos.pop(self.recipes[slug]["id"], None)
+            self.recipes[slug]["image"] = None
+            self._touch(slug)
+            return httpx.Response(200, json={})
         if path.endswith("/image"):
             slug = path.split("/")[3]
             rid = self.recipes[slug]["id"]
@@ -344,6 +350,21 @@ async def test_photo_from_url_keeps_old_photo_and_undo_restores_it(server, fake)
     await call(server, "undo_change", {"slug": "lasagne", "event_id": event["id"], "version": out["version"]})
     assert fake.photos["r-lasagne"] == OLD_PHOTO
     assert fake.event_photos[claude_events(fake)[-1]["id"]] == NEW_PHOTO  # the undo can itself be undone
+
+
+async def test_undo_photo_added_where_there_was_none_removes_it(server, fake):
+    fake.recipes["lasagne"]["image"] = None
+    fake.photos.pop("r-lasagne")
+    out = payload(await call(server, "set_recipe_image_from_url", {
+        "slug": "lasagne", "image_url": "https://example.com/lasagne.jpg"}))
+    added = claude_events(fake)[-1]
+    assert added["id"] not in fake.event_photos  # nothing to keep: there was no photo
+    undone = payload(await call(server, "undo_change", {"slug": "lasagne", "event_id": added["id"], "version": out["version"]}))
+    assert undone["has_photo"] is False and "r-lasagne" not in fake.photos
+    assert fake.event_photos[claude_events(fake)[-1]["id"]] == NEW_PHOTO  # the removed photo is kept
+    redo = payload(await call(server, "undo_change", {
+        "slug": "lasagne", "event_id": claude_events(fake)[-1]["id"], "version": undone["version"]}))
+    assert redo["has_photo"] is True and fake.photos["r-lasagne"] == NEW_PHOTO  # and the undo can be undone
 
 
 async def test_find_photo_on_page(server, fake):
