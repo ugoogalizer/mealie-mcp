@@ -32,10 +32,15 @@ def build_app():
     if not url:
         sys.exit("MEALIE_URL is required, e.g. http://mealie:9000")
     mealie = Mealie(url, token)
-    recipes = Recipes(mealie, public_url=os.environ.get("MEALIE_PUBLIC_URL") or url)
+    recipes = Recipes(
+        mealie,
+        public_url=os.environ.get("MEALIE_PUBLIC_URL") or url,
+        require_category=_flag("REQUIRE_CATEGORY", False),
+    )
+    guide = os.environ.get("HOUSE_GUIDE_FILE")
     hosts = _list("ALLOWED_HOSTS")
     security = TransportSecuritySettings(enable_dns_rebinding_protection=bool(hosts), allowed_hosts=hosts)
-    app = build_server(recipes).streamable_http_app(
+    app = build_server(recipes, Path(guide) if guide else None).streamable_http_app(
         stateless_http=True, json_response=True, transport_security=security, host="0.0.0.0"
     )
 

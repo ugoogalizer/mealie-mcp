@@ -179,7 +179,21 @@ def fake():
 
 
 @pytest.fixture
-def server(fake):
+def guide(tmp_path):
+    path = tmp_path / "house-guide.md"
+    path.write_text("Categories: the type of dish, singular.\n")
+    return path
+
+
+@pytest.fixture
+def server(fake, guide):
+    mealie = Mealie("http://mealie", "tok", transport=httpx.MockTransport(fake))
+    return build_server(Recipes(mealie, "https://mealie.example", require_category=True), guide)
+
+
+@pytest.fixture
+def plain_server(fake):
+    """No house guide, no category requirement: the defaults."""
     mealie = Mealie("http://mealie", "tok", transport=httpx.MockTransport(fake))
     return build_server(Recipes(mealie, "https://mealie.example"))
 
@@ -210,7 +224,7 @@ def claude_events(fake):
 async def test_tool_list_has_no_delete(server):
     names = {t.name for t in await server.list_tools()}
     assert names == {
-        "search_recipes", "get_recipe", "match_ingredients", "list_categories", "get_recipe_history",
+        "search_recipes", "get_recipe", "match_ingredients", "get_house_guide", "list_categories", "get_recipe_history",
         "find_photo_on_page", "create_recipe", "copy_recipe", "create_category",
         "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
     }
@@ -258,18 +272,23 @@ async def test_create_refuses_unknown_food_or_unit_and_creates_nothing(server, f
 
 async def test_create_needs_an_existing_category(server, fake):
     base = {"name": "Chimichurri", "ingredients": ["parsley"], "instructions": ["Chop"]}
-    with pytest.raises(Exception, match="at least one category"):
+    with pytest.raises(Exception, match="requires at least one category"):
         await call(server, "create_recipe", {**base, "categories": []})
+    with pytest.raises(Exception, match="requires at least one category"):
+        await call(server, "create_recipe", base)
     with pytest.raises(Exception, match="Categories not in Mealie: Sauce. Existing: Breakfast, Desserts"):
         await call(server, "create_recipe", {**base, "categories": ["Sauce"]})
     assert "chimichurri" not in fake.recipes
     assert payload(await call(server, "create_category", {"name": "Sauce"})) == {"created_category": "Sauce"}
     with pytest.raises(Exception, match="already exists"):
         await call(server, "create_category", {"name": "sauce"})
-    with pytest.raises(Exception, match="same as the existing category 'Sauce'"):
+    with pytest.raises(Exception, match="looks like the existing category 'Sauce'.*Ask the user"):
         await call(server, "create_category", {"name": "Sauces"})
-    with pytest.raises(Exception, match="same as the existing category 'Desserts'"):
+    with pytest.raises(Exception, match="looks like the existing category 'Desserts'"):
         await call(server, "create_category", {"name": "Dessert"})
+    # The user decides: with their confirmation, a similar category can be created.
+    assert payload(await call(server, "create_category", {"name": "Dessert", "user_confirmed_similar": True})) == {
+        "created_category": "Dessert"}
     assert "Sauce" in payload(await call(server, "list_categories", {}))
     out = payload(await call(server, "create_recipe", {**base, "categories": ["Sauce"]}))
     assert out["categories"] == ["Sauce"]
@@ -280,7 +299,7 @@ async def test_update_categories_and_warn_when_missing(server, fake):
     out = payload(await call(server, "update_recipe", {
         "slug": "lasagne", "version": "2026-11-01T10:00:00", "change_summary": "x", "description": "Rich"}))
     assert any("no category" in w for w in out["warnings"])
-    with pytest.raises(Exception, match="at least one category"):
+    with pytest.raises(Exception, match="requires at least one category"):
         await call(server, "update_recipe", {
             "slug": "lasagne", "version": out["version"], "change_summary": "x", "categories": []})
     out = payload(await call(server, "update_recipe", {
@@ -288,6 +307,34 @@ async def test_update_categories_and_warn_when_missing(server, fake):
     assert out["categories"] == ["Pasta", "Dinner"] and "warnings" not in out
     history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
     assert history[0]["replaced"] == {"categories": []}
+
+
+async def test_house_guide(server, guide):
+    assert server.instructions.endswith("Categories: the type of dish, singular.")
+    assert "take precedence" in server.instructions
+    assert payload(await call(server, "get_house_guide", {})) == {
+        "house_guide": "Categories: the type of dish, singular.", "require_category": True}
+    guide.write_text("Tags: main protein and cooking method.")  # edits apply without a restart
+    assert payload(await call(server, "get_house_guide", {}))["house_guide"] == "Tags: main protein and cooking method."
+
+
+async def test_defaults_have_no_guide_and_no_category_requirement(plain_server, fake):
+    assert "House guide" not in plain_server.instructions
+    assert payload(await call(plain_server, "get_house_guide", {})) == {"house_guide": None, "require_category": False}
+    out = payload(await call(plain_server, "create_recipe", {"name": "Toast", "ingredients": ["bread"], "instructions": ["Toast"]}))
+    assert out["categories"] == []
+    fake.recipes["lasagne"]["recipeCategory"] = []
+    out = payload(await call(plain_server, "update_recipe", {
+        "slug": "lasagne", "version": "2026-11-01T10:00:00", "change_summary": "x", "description": "Rich"}))
+    assert "warnings" not in out
+
+
+async def test_server_code_has_no_household_conventions():
+    """Household conventions belong in the house guide, not in this public code."""
+    import mealie_mcp.server as srv
+    text = srv.INSTRUCTIONS.casefold()
+    for word in ("australia", "coriander", "fodmap", "singular", "tbsp = 20"):
+        assert word not in text
 
 
 async def test_match_ingredients(server):
