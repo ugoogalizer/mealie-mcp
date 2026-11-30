@@ -92,6 +92,10 @@ class Mealie:
         """Mealie downloads the image at url and makes it the recipe's photo."""
         await self._request("POST", f"/api/recipes/{slug}/image", json={"url": url})
 
+    async def read_page(self, url: str) -> Any:
+        """Mealie's recipe importer reads the page (from Mealie, which has internet access) without saving."""
+        return await self._request("POST", "/api/recipes/test-scrape-url", json={"url": url, "useOpenAI": False})
+
     async def upload_image(self, slug: str, data: bytes) -> None:
         await self._request(
             "PUT", f"/api/recipes/{slug}/image",

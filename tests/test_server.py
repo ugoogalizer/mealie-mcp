@@ -114,6 +114,11 @@ class FakeMealie:
             parts = path.split("/")  # /api/media/recipes/<id>/images/(original.webp|timeline/<event>/original.webp)
             data = self.event_photos.get(parts[7]) if parts[6] == "timeline" else self.photos.get(parts[4])
             return httpx.Response(200, content=data) if data else httpx.Response(404)
+        if path == "/api/recipes/test-scrape-url":
+            if "nophoto" in body["url"]:
+                return httpx.Response(200, json={"name": "x", "image": None})
+            return httpx.Response(200, json={"url": body["url"], "orgURL": body["url"],
+                                             "recipe": {"name": "x", "image": [{"url": "https://cdn.example/a.jpg"}]}})
         if path.endswith("/duplicate"):
             src = self.recipes[path.split("/")[3]]
             slug = body["name"].lower().replace(" ", "-")
@@ -183,7 +188,8 @@ def claude_events(fake):
 async def test_tool_list_has_no_delete(server):
     names = {t.name for t in await server.list_tools()}
     assert names == {
-        "search_recipes", "get_recipe", "match_ingredients", "get_recipe_history", "create_recipe", "copy_recipe",
+        "search_recipes", "get_recipe", "match_ingredients", "get_recipe_history", "find_photo_on_page",
+        "create_recipe", "copy_recipe",
         "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
     }
     assert not [n for n in names if "delete" in n]
@@ -318,6 +324,16 @@ async def test_photo_from_url_keeps_old_photo_and_undo_restores_it(server, fake)
     await call(server, "undo_change", {"slug": "lasagne", "event_id": event["id"], "version": out["version"]})
     assert fake.photos["r-lasagne"] == OLD_PHOTO
     assert fake.event_photos[claude_events(fake)[-1]["id"]] == NEW_PHOTO  # the undo can itself be undone
+
+
+async def test_find_photo_on_page(server, fake):
+    out = payload(await call(server, "find_photo_on_page", {"page_url": "https://recipes.example/lasagne"}))
+    assert out == {"photo_url": "https://cdn.example/a.jpg"}
+    out = payload(await call(server, "find_photo_on_page", {"page_url": "https://recipes.example/nophoto"}))
+    assert out["photo_url"] is None
+    with pytest.raises(Exception, match="http or https"):
+        await call(server, "find_photo_on_page", {"page_url": "javascript:alert(1)"})
+    assert not patches(fake)  # nothing saved
 
 
 async def test_undo_rejects_foreign_events(server, fake):
