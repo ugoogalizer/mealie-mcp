@@ -260,15 +260,19 @@ async def test_create_needs_an_existing_category(server, fake):
     base = {"name": "Chimichurri", "ingredients": ["parsley"], "instructions": ["Chop"]}
     with pytest.raises(Exception, match="at least one category"):
         await call(server, "create_recipe", {**base, "categories": []})
-    with pytest.raises(Exception, match="Categories not in Mealie: Sauces. Existing: Breakfast, Desserts"):
-        await call(server, "create_recipe", {**base, "categories": ["Sauces"]})
+    with pytest.raises(Exception, match="Categories not in Mealie: Sauce. Existing: Breakfast, Desserts"):
+        await call(server, "create_recipe", {**base, "categories": ["Sauce"]})
     assert "chimichurri" not in fake.recipes
-    assert payload(await call(server, "create_category", {"name": "Sauces"})) == {"created_category": "Sauces"}
+    assert payload(await call(server, "create_category", {"name": "Sauce"})) == {"created_category": "Sauce"}
     with pytest.raises(Exception, match="already exists"):
-        await call(server, "create_category", {"name": "sauces"})
-    assert "Sauces" in payload(await call(server, "list_categories", {}))
-    out = payload(await call(server, "create_recipe", {**base, "categories": ["Sauces"]}))
-    assert out["categories"] == ["Sauces"]
+        await call(server, "create_category", {"name": "sauce"})
+    with pytest.raises(Exception, match="same as the existing category 'Sauce'"):
+        await call(server, "create_category", {"name": "Sauces"})
+    with pytest.raises(Exception, match="same as the existing category 'Desserts'"):
+        await call(server, "create_category", {"name": "Dessert"})
+    assert "Sauce" in payload(await call(server, "list_categories", {}))
+    out = payload(await call(server, "create_recipe", {**base, "categories": ["Sauce"]}))
+    assert out["categories"] == ["Sauce"]
 
 
 async def test_update_categories_and_warn_when_missing(server, fake):

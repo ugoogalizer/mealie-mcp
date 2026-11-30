@@ -48,7 +48,8 @@ when changing ingredients, pass back the id of each ingredient you keep. Every c
 recipe's timeline: get_recipe_history lists them and undo_change reverses one (show the user what it will
 restore first). Use copy_recipe only when the user wants a separate variant.
 
-Categories: every recipe needs at least one category: the type of dish (e.g. Dinner, Pasta, Desserts).
+Categories: every recipe needs at least one category: the type of dish (e.g. Dinner, Pasta, Sauce).
+Category names are singular: "Sauce", not "Sauces".
 Use every existing category that fits (list_categories). Only use a diet category such as Low FODMAP when the
 user says so or the recipe is clearly written for it; ask if unsure. If no existing category fits (e.g. a sauce),
 propose a new one to the user and create it with create_category only after they agree.
@@ -128,6 +129,15 @@ def _find_image(obj: Any, depth: int = 0) -> str | None:
     else:
         return None
     return next((u for c in children if isinstance(c, (dict, list)) and (u := _find_image(c, depth + 1))), None)
+
+
+def _singular(name: str) -> str:
+    """Rough singular form, only to catch "Sauce" vs "Sauces" duplicates."""
+    n = norm(name)
+    for suffix, repl in (("ies", "y"), ("ches", "ch"), ("shes", "sh"), ("ses", "s"), ("xes", "x"), ("s", "")):
+        if n.endswith(suffix) and len(n) > len(suffix) + 2:
+            return n[: -len(suffix)] + repl
+    return n
 
 
 def _renamed(result: dict[str, Any], old_slug: str) -> None:
@@ -673,11 +683,13 @@ def build_server(recipes: Recipes) -> MCPServer:
 
     @server.tool(annotations=adds)
     async def create_category(name: str) -> dict[str, Any]:
-        """Add a recipe category (a type of dish, e.g. "Sauces"), shared by every recipe. Only after the user has
-        agreed: categories are a small, deliberate set."""
+        """Add a recipe category (a type of dish, e.g. "Sauce"), shared by every recipe. Names are singular. Only
+        after the user has agreed: categories are a small, deliberate set."""
         existing = await mealie.categories()
         if hit := next((c for c in existing if norm(c["name"]) == norm(name)), None):
             raise MealieError(f"The category '{hit['name']}' already exists.")
+        if hit := next((c for c in existing if _singular(c["name"]) == _singular(name)), None):
+            raise MealieError(f"'{name}' is the same as the existing category '{hit['name']}' (singular/plural); use it.")
         category = await mealie.create_category(name.strip())
         return {"created_category": category.get("name")}
 
