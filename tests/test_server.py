@@ -16,25 +16,72 @@ from mealie_mcp.mealie import Mealie
 from mealie_mcp.server import Recipes, build_server
 
 ME = {"id": "u-claude", "groupSlug": "home"}
+OLD_PHOTO, NEW_PHOTO = b"old-webp", b"new-webp"
 
 
 class FakeMealie:
     def __init__(self):
         self.recipes = {
-            "lasagne": {"id": "r-lasagne", "slug": "lasagne", "name": "Lasagne", "userId": "u-human", "tags": [],
-                        "updatedAt": "2026-11-01T10:00:00",
-                        "recipeIngredient": [{"display": "500 g mince"}], "recipeInstructions": [{"text": "Bake"}]},
+            "lasagne": {
+                "id": "r-lasagne", "slug": "lasagne", "name": "Lasagne", "userId": "u-human", "tags": [],
+                "updatedAt": "2026-11-01T10:00:00", "image": "abc",
+                "recipeIngredient": [
+                    {"referenceId": "i-mince", "quantity": 500, "unit": {"id": "un-g", "name": "gram"},
+                     "food": {"id": "f-mince", "name": "beef mince"}, "note": "", "display": "500 gram beef mince"},
+                    {"referenceId": "i-cream", "quantity": 1, "unit": {"id": "un-cup", "name": "cup"},
+                     "food": {"id": "f-cream", "name": "cream"}, "note": "", "display": "1 cup cream"},
+                ],
+                "recipeInstructions": [{"text": "Brown the mince", "ingredientReferences": [{"referenceId": "i-mince"}]},
+                                       {"text": "Add cream", "ingredientReferences": [{"referenceId": "i-cream"}]}],
+            },
         }
+        self.photos = {"r-lasagne": OLD_PHOTO}
         self.tags = [{"id": "t1", "name": "Dinner", "slug": "dinner"}]
+        self.foods = [
+            {"id": "f-mince", "name": "beef mince", "aliases": [{"name": "ground beef"}]},
+            {"id": "f-cream", "name": "cream", "aliases": []},
+            {"id": "f-cilantro", "name": "cilantro", "pluralName": None, "aliases": [], "labelId": None},
+            {"id": "f-oil", "name": "olive oil", "aliases": []},
+        ]
+        self.units = [
+            {"id": "un-g", "name": "gram", "abbreviation": "g", "aliases": []},
+            {"id": "un-cup", "name": "cup", "pluralName": "cups", "aliases": []},
+            {"id": "un-tbsp", "name": "tablespoon", "abbreviation": "tbsp", "aliases": []},
+        ]
+        self.events: dict[str, dict] = {}
+        self.event_photos: dict[str, bytes] = {}
         self.calls: list[tuple[str, str, object]] = []
         self.timeline_fails = False
+        self.ticks = 0
+
+    def _touch(self, slug):
+        self.ticks += 1
+        self.recipes[slug]["updatedAt"] = f"2026-11-30T10:00:{self.ticks:02d}"
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content) if request.content else None
         path, method = request.url.path, request.method
+        ctype = request.headers.get("content-type", "")
+        body = json.loads(request.content) if request.content and "json" in ctype else None
         self.calls.append((method, path, body))
         if path == "/api/users/self":
             return httpx.Response(200, json=ME)
+        if path == "/api/foods":
+            if method == "POST":
+                food = {"id": f"f-{len(self.foods)}", **body}
+                self.foods.append(food)
+                return httpx.Response(201, json=food)
+            return httpx.Response(200, json={"items": self.foods})
+        if path.startswith("/api/foods/") and method == "PUT":
+            fid = path.split("/")[3]
+            i = next(n for n, f in enumerate(self.foods) if f["id"] == fid)
+            self.foods[i] = {**body, "id": fid}
+            return httpx.Response(200, json=self.foods[i])
+        if path == "/api/units":
+            if method == "POST":
+                unit = {"id": f"un-{len(self.units)}", **body}
+                self.units.append(unit)
+                return httpx.Response(201, json=unit)
+            return httpx.Response(200, json={"items": self.units})
         if path == "/api/recipes" and method == "POST":
             slug = body["name"].lower().replace(" ", "-")
             self.recipes[slug] = {"id": f"r-{slug}", "slug": slug, "name": body["name"], "userId": ME["id"],
@@ -48,24 +95,55 @@ class FakeMealie:
             tag = {"id": f"t{len(self.tags) + 1}", "name": body["name"], "slug": body["name"].lower()}
             self.tags.append(tag)
             return httpx.Response(201, json=tag)
-        if path == "/api/recipes/timeline/events" and method == "POST":
-            if self.timeline_fails:
-                return httpx.Response(403, json={"detail": "forbidden"})
-            return httpx.Response(201, json={"id": "e1", **body})
+        if path == "/api/recipes/timeline/events":
+            if method == "POST":
+                if self.timeline_fails:
+                    return httpx.Response(403, json={"detail": "forbidden"})
+                event = {"id": f"e{len(self.events) + 1}", **body}
+                self.events[event["id"]] = event
+                return httpx.Response(201, json=event)
+            items = sorted(self.events.values(), key=lambda e: e["timestamp"], reverse=True)
+            return httpx.Response(200, json={"items": items})
+        if path.startswith("/api/recipes/timeline/events/"):
+            parts = path.split("/")
+            if len(parts) == 7 and parts[6] == "image":
+                self.event_photos[parts[5]] = _upload(request)
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json=self.events[parts[5]])
+        if path.startswith("/api/media/recipes/"):
+            parts = path.split("/")  # /api/media/recipes/<id>/images/(original.webp|timeline/<event>/original.webp)
+            data = self.event_photos.get(parts[7]) if parts[6] == "timeline" else self.photos.get(parts[4])
+            return httpx.Response(200, content=data) if data else httpx.Response(404)
         if path.endswith("/duplicate"):
             src = self.recipes[path.split("/")[3]]
             slug = body["name"].lower().replace(" ", "-")
-            self.recipes[slug] = {**src, "slug": slug, "name": body["name"], "userId": ME["id"]}
+            self.recipes[slug] = {**src, "id": f"r-{slug}", "slug": slug, "name": body["name"], "userId": ME["id"]}
             return httpx.Response(201, json=self.recipes[slug])
+        if path.endswith("/image"):
+            slug = path.split("/")[3]
+            rid = self.recipes[slug]["id"]
+            self.photos[rid] = NEW_PHOTO if method == "POST" else _upload(request)
+            self.recipes[slug]["image"] = "new"
+            self._touch(slug)
+            return httpx.Response(200, json={})
         if path.startswith("/api/recipes/"):
             slug = path.split("/")[3]
             if slug not in self.recipes:
                 return httpx.Response(404, json={"detail": "not found"})
             if method == "PATCH":
                 self.recipes[slug].update(body)
-                self.recipes[slug]["updatedAt"] = f"2026-11-30T10:00:{len(self.calls):02d}"
+                self._touch(slug)
             return httpx.Response(200, json=self.recipes[slug])
         return httpx.Response(404)
+
+
+def _upload(request: httpx.Request) -> bytes:
+    """The file part of a multipart upload (enough for these tests)."""
+    raw = request.content
+    for payload in (OLD_PHOTO, NEW_PHOTO):
+        if payload in raw:
+            return payload
+    return b"?"
 
 
 @pytest.fixture
@@ -80,8 +158,7 @@ def server(fake):
 
 
 async def call(server, name, args):
-    result = await server.call_tool(name, args)
-    return result
+    return await server.call_tool(name, args)
 
 
 def payload(result):
@@ -95,43 +172,115 @@ def payload(result):
     return result
 
 
+def patches(fake):
+    return [c[2] for c in fake.calls if c[0] == "PATCH"]
+
+
+def claude_events(fake):
+    return [e for e in fake.events.values() if e["subject"] == "Changed by Claude"]
+
+
 async def test_tool_list_has_no_delete(server):
     names = {t.name for t in await server.list_tools()}
-    assert names == {"search_recipes", "get_recipe", "create_recipe", "copy_recipe", "update_recipe"}
+    assert names == {
+        "search_recipes", "get_recipe", "match_ingredients", "get_recipe_history", "create_recipe", "copy_recipe",
+        "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
+    }
+    assert not [n for n in names if "delete" in n]
 
 
-async def test_create_recipe_builds_patch(server, fake):
+async def test_create_structured_recipe_with_step_links(server, fake):
     out = payload(await call(server, "create_recipe", {
-        "name": "Pancakes", "ingredients": ["1 cup flour", " ", "1 egg"], "instructions": ["Mix", "Fry"],
+        "name": "Pancakes",
+        "ingredients": [
+            {"quantity": 2, "unit": "Tbsp", "food": "Olive Oil", "note": "extra virgin"},
+            {"quantity": 250, "unit": "g", "food": "ground beef", "section": "Filling"},
+            "salt, to taste",
+        ],
+        "instructions": [{"text": "Heat the oil", "ingredients": [1]}, {"text": "Brown it", "ingredients": [2, 1]}],
         "servings": 4, "prep_minutes": 10, "tags": ["dinner", "Breakfast"],
         "notes": [{"title": "Tip", "text": "Rest the batter"}],
     }))
-    patch = [c for c in fake.calls if c[0] == "PATCH"][-1][2]
-    assert patch["recipeIngredient"] == [
-        {"note": "1 cup flour", "display": "1 cup flour", "originalText": "1 cup flour"},
-        {"note": "1 egg", "display": "1 egg", "originalText": "1 egg"},
-    ]
-    assert [s["text"] for s in patch["recipeInstructions"]] == ["Mix", "Fry"]
-    assert patch["prepTime"] == "10 minutes" and patch["prepTimeSeconds"] == 600
-    assert [t["name"] for t in patch["tags"]] == ["Dinner", "Breakfast"]  # existing tag reused, new one created
+    body = patches(fake)[-1]
+    oil, mince, salt = body["recipeIngredient"]
+    assert oil["unit"]["id"] == "un-tbsp" and oil["food"]["id"] == "f-oil" and oil["quantity"] == 2
+    assert oil["display"] == "2 tablespoon olive oil, extra virgin"
+    assert mince["food"]["id"] == "f-mince" and mince["title"] == "Filling"  # matched on alias
+    assert salt["food"] is None and salt["note"] == "salt, to taste" and salt["quantity"] is None
+    steps = body["recipeInstructions"]
+    assert steps[0]["ingredientReferences"] == [{"referenceId": oil["referenceId"]}]
+    assert [r["referenceId"] for r in steps[1]["ingredientReferences"]] == [mince["referenceId"], oil["referenceId"]]
+    assert body["prepTime"] == "10 minutes"
+    assert [t["name"] for t in body["tags"]] == ["Dinner", "Breakfast"]
     assert out["url"] == "https://mealie.example/g/home/r/pancakes"
-    assert out["created_by_me"] is True
+    assert out["instructions"][1]["ingredients"] == [2, 1]
+    assert out["ingredients"][0]["unit"] == "tablespoon" and out["created_by_me"] is True
 
 
-async def test_update_in_place_with_timeline(server, fake):
+async def test_create_refuses_unknown_food_or_unit_and_creates_nothing(server, fake):
+    with pytest.raises(Exception, match="units not in Mealie: bunch.*foods not in Mealie: coriander"):
+        await call(server, "create_recipe", {
+            "name": "Salsa", "ingredients": [{"quantity": 1, "unit": "bunch", "food": "coriander"}],
+            "instructions": ["Chop"],
+        })
+    assert "salsa" not in fake.recipes and not patches(fake)
+
+
+async def test_match_ingredients(server):
+    out = payload(await call(server, "match_ingredients", {"items": [
+        {"food": "ground beef", "unit": "TBSP"}, {"food": "cilantr"}, {"unit": "bunch"},
+    ]}))
+    assert out[0] == {"food": {"asked": "ground beef", "match": "beef mince"},
+                      "unit": {"asked": "TBSP", "match": "tablespoon"}}
+    assert out[1]["food"]["match"] is None and "cilantro" in out[1]["food"]["candidates"]
+    assert out[2]["unit"]["match"] is None
+
+
+async def test_update_food_renames_and_keeps_old_name_as_alias(server, fake):
+    out = payload(await call(server, "update_food", {"food": "cilantro", "new_name": "coriander"}))
+    assert out["food"] == "coriander" and out["aliases"] == ["cilantro"]
+    put = [c[2] for c in fake.calls if c[0] == "PUT" and c[1].startswith("/api/foods/")][-1]
+    assert set(put) <= {"id", "name", "pluralName", "description", "extras", "labelId", "aliases",
+                        "substitutions", "householdsWithIngredientFood"}
+    match = payload(await call(server, "match_ingredients", {"items": [{"food": "Cilantro"}]}))
+    assert match[0]["food"]["match"] == "coriander"  # cache was invalidated
+
+
+async def test_create_food_and_unit_refuse_duplicates(server, fake):
+    with pytest.raises(Exception, match="already exists as the food 'beef mince'"):
+        await call(server, "create_food", {"name": "Ground Beef"})
+    with pytest.raises(Exception, match="already exists as the unit 'tablespoon'"):
+        await call(server, "create_unit", {"name": "tbsp"})
+    out = payload(await call(server, "create_food", {"name": "capsicum", "plural_name": "capsicums"}))
+    assert out["created_food"] == "capsicum"
+    unit = payload(await call(server, "create_unit", {"name": "bunch", "plural_name": "bunches"}))
+    assert unit["created_unit"] == "bunch"
+
+
+async def test_update_in_place_records_before_and_undo_restores(server, fake):
     current = payload(await call(server, "get_recipe", {"slug": "lasagne"}))
-    assert current["version"] == "2026-11-01T10:00:00" and current["created_by_me"] is False
+    assert current["version"] == "2026-11-01T10:00:00" and current["instructions"][1]["ingredients"] == [2]
+    mince_id = current["ingredients"][0]["id"]
     out = payload(await call(server, "update_recipe", {
-        "slug": "lasagne", "version": current["version"], "change_summary": "Swapped cream for oat cream",
-        "ingredients": ["500 g mince", "oat cream"],
+        "slug": "lasagne", "version": current["version"], "change_summary": "Oil instead of cream",
+        "ingredients": [{"id": mince_id, "quantity": 500, "unit": "g", "food": "beef mince"},
+                        {"quantity": 1, "unit": "tbsp", "food": "olive oil"}],
     }))
-    assert out["slug"] == "lasagne" and out["ingredients"] == ["500 g mince", "oat cream"]
-    patch = [c for c in fake.calls if c[0] == "PATCH"][-1][2]
-    assert set(patch) == {"recipeIngredient"}  # only the fields given
-    event = [c for c in fake.calls if c[1] == "/api/recipes/timeline/events"][-1][2]
-    assert event["recipeId"] == "r-lasagne" and event["eventType"] == "info"
-    assert event["subject"] == "Changed by Claude" and event["eventMessage"] == "Swapped cream for oat cream"
-    assert "timeline_warning" not in out
+    assert out["instructions"][0]["ingredients"] == [1]  # kept id, kept link
+    assert out["warnings"] == ["Step 2 lost its link to 1 removed ingredient(s)."]
+    assert set(patches(fake)[-1]) == {"recipeIngredient", "recipeInstructions"}
+
+    history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
+    assert history[0]["summary"] == "Oil instead of cream"
+    assert history[0]["replaced"]["ingredients"] == ["500 gram beef mince", "1 cup cream"]
+
+    undone = payload(await call(server, "undo_change", {
+        "slug": "lasagne", "event_id": history[0]["event_id"], "version": out["version"],
+    }))
+    assert [i["text"] for i in undone["ingredients"]] == ["500 gram beef mince", "1 cup cream"]
+    assert undone["instructions"][1]["ingredients"] == [2]  # link restored
+    assert fake.recipes["lasagne"]["recipeIngredient"][1]["unit"]["name"] == "cup"
+    assert len(claude_events(fake)) == 2 and claude_events(fake)[-1]["eventMessage"].startswith("Undid: Oil")
 
 
 async def test_update_refused_when_recipe_changed_since_read(server, fake):
@@ -139,10 +288,10 @@ async def test_update_refused_when_recipe_changed_since_read(server, fake):
         await call(server, "update_recipe", {
             "slug": "lasagne", "version": "2026-10-01T00:00:00", "change_summary": "x", "description": "x",
         })
-    assert not [c for c in fake.calls if c[0] == "PATCH"]
+    assert not patches(fake)
 
 
-async def test_update_needs_a_field(server, fake):
+async def test_update_needs_a_field(server):
     with pytest.raises(Exception, match="Nothing to change"):
         await call(server, "update_recipe", {"slug": "lasagne", "version": "2026-11-01T10:00:00", "change_summary": "x"})
 
@@ -153,7 +302,29 @@ async def test_update_saved_even_if_timeline_fails(server, fake):
         "slug": "lasagne", "version": "2026-11-01T10:00:00", "change_summary": "x", "description": "Rich",
     }))
     assert fake.recipes["lasagne"]["description"] == "Rich"
-    assert "timeline entry failed" in out["timeline_warning"]
+    assert "undo record" in out["warnings"][0]
+
+
+async def test_photo_from_url_keeps_old_photo_and_undo_restores_it(server, fake):
+    with pytest.raises(Exception, match="http or https"):
+        await call(server, "set_recipe_image_from_url", {"slug": "lasagne", "image_url": "file:///etc/passwd"})
+    out = payload(await call(server, "set_recipe_image_from_url", {
+        "slug": "lasagne", "image_url": "https://example.com/lasagne.jpg"}))
+    assert fake.photos["r-lasagne"] == NEW_PHOTO and out["has_photo"]
+    event = claude_events(fake)[-1]
+    assert fake.event_photos[event["id"]] == OLD_PHOTO
+    history = payload(await call(server, "get_recipe_history", {"slug": "lasagne"}))
+    assert history[0]["replaced"] == {"photo": "previous photo saved"}
+    await call(server, "undo_change", {"slug": "lasagne", "event_id": event["id"], "version": out["version"]})
+    assert fake.photos["r-lasagne"] == OLD_PHOTO
+    assert fake.event_photos[claude_events(fake)[-1]["id"]] == NEW_PHOTO  # the undo can itself be undone
+
+
+async def test_undo_rejects_foreign_events(server, fake):
+    fake.events["x1"] = {"id": "x1", "recipeId": "r-lasagne", "subject": "Made it", "eventMessage": "yum",
+                         "timestamp": "2026-11-01T00:00:00"}
+    with pytest.raises(Exception, match="not a change Claude made"):
+        await call(server, "undo_change", {"slug": "lasagne", "event_id": "x1", "version": "2026-11-01T10:00:00"})
 
 
 async def test_copy_leaves_original(server, fake):

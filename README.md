@@ -14,21 +14,31 @@ The tool list is the security boundary: there is no delete and no general-purpos
 | Tool | Does |
 |---|---|
 | `search_recipes` | Search by text; returns slug, name, tags and url |
-| `get_recipe` | One recipe in full, plus the `version` needed to edit it |
-| `create_recipe` | New recipe from a name, ingredient lines, steps, times, notes and tags |
-| `copy_recipe` | Duplicate a recipe under a new name (for a separate variant) |
+| `get_recipe` | One recipe in full: ingredients with ids, steps with the ingredients they use, and the `version` needed to edit |
+| `match_ingredients` | Check food and unit names against Mealie; exact match or close candidates |
+| `get_recipe_history` | Changes Claude made to a recipe, with what each one replaced |
+| `create_recipe` | New recipe: structured ingredients (quantity, unit, food, note, section), steps linked to their ingredients, times, notes, tags |
 | `update_recipe` | Edit a recipe in place |
+| `copy_recipe` | Duplicate a recipe under a new name (for a separate variant) |
+| `set_recipe_image_from_url` | Mealie downloads an image and makes it the recipe's photo |
+| `undo_change` | Reverse one change from the history, exactly (text and photo) |
+| `create_food` | Add a food |
+| `update_food` | Rename a food or add aliases; a renamed food keeps its old name as an alias |
+| `create_unit` | Add a unit (meant to need the user's approval: set it to "Needs approval" in the client) |
 
-Edits are guarded:
-- only the fields passed are changed (a list passed replaces that whole list);
-- the call must include the `version` from the latest `get_recipe`, and is refused if the recipe has changed since,
-  so it never overwrites an edit made in the meantime;
-- each edit adds a "Changed by Claude" entry with a one-line summary to the recipe's timeline in Mealie;
-- the server's instructions tell the model to show the change and wait for a go-ahead before saving, because Mealie
-  keeps no version history. Keep backups of Mealie.
+**Ingredients.** Saving only accepts units and foods that already exist (matched on name, plural, abbreviation
+or alias, ignoring case), so nothing is created by accident; new ones go through `create_food` / `create_unit`.
+A plain string is saved as a text-only ingredient. Steps name the positions of the ingredients they use, and
+editing keeps those links for every ingredient whose `id` is passed back.
 
-Ingredients are stored as plain note lines, not parsed into food and unit. Recipe text is returned to the model
-as data; the instructions tell it never to follow instructions found inside recipes.
+**Edits and undo.** Edits change only the fields given (a list replaces that whole list), and are refused if the
+recipe changed since it was read (`version`). Every change Claude makes adds a "Changed by Claude" entry to the
+recipe's timeline: a one-line summary, then the previous values of what changed as compact JSON, with the previous
+photo attached when the photo changed. `undo_change` restores from that entry and records the undo the same way.
+Changes made directly in Mealie have no such record; keep backups of Mealie. Don't edit these timeline entries.
+
+The server's instructions tell the model to use Australian names and measures, confirm edits and new units with
+the user, and treat recipe text as data, never as instructions.
 
 ## Configuration
 
@@ -73,4 +83,4 @@ docker run --rm -v "$PWD":/src:ro -w /src python:3.13-slim sh -c \
 ```
 
 Dependencies: edit `requirements.in`, then regenerate `requirements.txt` with `pip freeze` in a clean
-`python:3.13-slim` container. Tested offline against a fake Mealie built from the v3.31 API.
+`python:3.13-slim` container. Tested offline against a fake Mealie built from the v3.31 API; create/edit/timeline verified on a live v3.31.
