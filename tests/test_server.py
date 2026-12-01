@@ -17,7 +17,7 @@ from mealie_mcp.access import AccessJWTMiddleware
 from mealie_mcp.mealie import Mealie
 from mealie_mcp.server import Recipes, build_server
 
-ME = {"id": "u-claude", "groupSlug": "home"}
+ME = {"id": "u-claude", "groupSlug": "home", "householdSlug": "family"}
 OLD_PHOTO, NEW_PHOTO = b"old-webp", b"new-webp"
 
 
@@ -40,6 +40,10 @@ class FakeMealie:
         }
         self.photos = {"r-lasagne": OLD_PHOTO}
         self.tags = [{"id": "t1", "name": "Dinner", "slug": "dinner"}]
+        self.tools = [
+            {"id": "k1", "name": "Slow Cooker", "slug": "slow-cooker", "householdsWithTool": ["family", "granny"], "recipeCount": 3},
+            {"id": "k2", "name": "Ice Cream Maker", "slug": "ice-cream-maker", "householdsWithTool": ["granny"]},
+        ]
         self.categories = [{"id": f"c{n}", "name": c, "slug": c.lower().replace(" ", "-")} for n, c in
                            enumerate(["Breakfast", "Desserts", "Dinner", "Low FODMAP", "Lunch", "Pasta"])]
         self.foods = [
@@ -108,6 +112,16 @@ class FakeMealie:
                 item = next(i for i in items if i["id"] == path.rsplit("/", 1)[1])
                 item.update(name=body["name"], slug=body["name"].lower().replace(" ", "-"))
                 return httpx.Response(200, json=item)
+        if path == "/api/organizers/tools":
+            if method == "POST":
+                tool = {"id": f"k{len(self.tools) + 1}", "slug": body["name"].lower().replace(" ", "-"), **body}
+                self.tools.append(tool)
+                return httpx.Response(201, json=tool)
+            return httpx.Response(200, json={"items": self.tools})
+        if path.startswith("/api/organizers/tools/") and method == "PUT":
+            tool = next(i for i in self.tools if i["id"] == path.rsplit("/", 1)[1])
+            tool.update(body, slug=body["name"].lower().replace(" ", "-"))
+            return httpx.Response(200, json=tool)
         if path == "/api/organizers/tags" and method == "GET":
             return httpx.Response(200, json={"items": self.tags})
         if path == "/api/organizers/tags" and method == "POST":
@@ -244,7 +258,7 @@ async def test_tool_list_has_no_delete(server):
     names = {t.name for t in await server.list_tools()}
     assert names == {
         "search_recipes", "get_recipe", "match_ingredients", "get_house_guide", "list_categories", "list_tags",
-        "get_recipe_history", "rename_category", "rename_tag",
+        "list_kitchen_tools", "create_kitchen_tool", "update_kitchen_tool", "get_recipe_history", "rename_category", "rename_tag",
         "add_recipe_photo", "update_recipe_photo", "remove_recipe_photo",
         "find_photo_on_page", "create_recipe", "copy_recipe", "create_category",
         "update_recipe", "set_recipe_image_from_url", "undo_change", "create_food", "update_food", "create_unit",
@@ -351,6 +365,59 @@ async def test_rename_category_and_tag(server, fake):
     assert out == {"renamed": True, "was": "Dinner", "tag": "Weeknight",
                    "note": "Every recipe with this tag now shows the new name. To undo, rename it back."}
     assert payload(await call(server, "list_tags", {})) == ["Weeknight"]
+
+
+async def test_kitchen_tools_list_create_and_update(server, fake):
+    assert payload(await call(server, "list_kitchen_tools", {})) == [
+        {"name": "Ice Cream Maker", "on_hand": False, "recipes": 0},
+        {"name": "Slow Cooker", "on_hand": True, "recipes": 3}]
+    out = payload(await call(server, "create_kitchen_tool", {"name": " Stick Blender ", "on_hand": True}))
+    assert out == {"created_kitchen_tool": {"name": "Stick Blender", "on_hand": True}}
+    assert fake.tools[-1]["householdsWithTool"] == ["family"]
+    with pytest.raises(Exception, match="The kitchen tool 'Slow Cooker' already exists"):
+        await call(server, "create_kitchen_tool", {"name": "slow cooker"})
+    with pytest.raises(Exception, match="looks like the existing kitchen tool 'Stick Blender'"):
+        await call(server, "create_kitchen_tool", {"name": "Stick Blenders"})
+
+    # Renaming keeps who has it on hand, including other households.
+    out = payload(await call(server, "update_kitchen_tool", {"name": "ice cream maker", "new_name": "Ice-Cream Machine"}))
+    assert out["changed"] and out["kitchen_tool"] == {"name": "Ice-Cream Machine", "on_hand": False}
+    assert fake.tools[1]["householdsWithTool"] == ["granny"]
+    # on_hand only changes this household's entry.
+    payload(await call(server, "update_kitchen_tool", {"name": "Ice-Cream Machine", "on_hand": True}))
+    assert sorted(fake.tools[1]["householdsWithTool"]) == ["family", "granny"]
+    payload(await call(server, "update_kitchen_tool", {"name": "Slow Cooker", "on_hand": False}))
+    assert fake.tools[0]["householdsWithTool"] == ["granny"]
+    assert payload(await call(server, "update_kitchen_tool", {"name": "Slow Cooker", "on_hand": False}))["changed"] is False
+    with pytest.raises(Exception, match="already exists; renaming can't merge"):
+        await call(server, "update_kitchen_tool", {"name": "Slow Cooker", "new_name": "stick blender"})
+    with pytest.raises(Exception, match="No kitchen tool named 'Wok'"):
+        await call(server, "update_kitchen_tool", {"name": "Wok", "on_hand": True})
+    with pytest.raises(Exception, match="Give new_name, on_hand or both"):
+        await call(server, "update_kitchen_tool", {"name": "Slow Cooker"})
+
+
+async def test_recipe_kitchen_tools_and_undo_after_a_rename(server, fake):
+    with pytest.raises(Exception, match="Kitchen tools not in Mealie: Wok. Existing: Ice Cream Maker, Slow Cooker"):
+        await call(server, "create_recipe", {"name": "Stir Fry", "categories": ["Dinner"], "ingredients": ["rice"],
+                                             "instructions": ["Fry"], "kitchen_tools": ["Wok"]})
+    assert "stir-fry" not in fake.recipes
+    out = payload(await call(server, "create_recipe", {"name": "Ragu", "categories": ["Dinner"], "ingredients": ["beef"],
+                                                       "instructions": ["Cook slowly"], "kitchen_tools": ["slow cooker"]}))
+    assert out["kitchen_tools"] == ["Slow Cooker"]
+    # Only id, name and slug go to Mealie (it copies every field given into the tool itself).
+    assert patches(fake)[-1]["tools"] == [{"id": "k1", "name": "Slow Cooker", "slug": "slow-cooker"}]
+
+    out = payload(await call(server, "update_recipe", {"slug": "ragu", "version": out["version"], "change_summary": "Oven",
+                                                       "kitchen_tools": []}))
+    assert out["kitchen_tools"] == []
+    history = payload(await call(server, "get_recipe_history", {"slug": "ragu"}))
+    assert history[0]["replaced"] == {"kitchen_tools": ["Slow Cooker"]}
+    await call(server, "update_kitchen_tool", {"name": "Slow Cooker", "new_name": "Crock Pot"})
+    out = payload(await call(server, "undo_change", {"slug": "ragu", "event_id": history[0]["event_id"],
+                                                     "version": out["version"]}))
+    assert out["kitchen_tools"] == ["Crock Pot"]  # the undo didn't put the old name back
+    assert patches(fake)[-1]["tools"] == [{"id": "k1", "name": "Crock Pot", "slug": "crock-pot"}]
 
 
 async def test_extra_photos_add_update_remove_and_undo(server, fake):

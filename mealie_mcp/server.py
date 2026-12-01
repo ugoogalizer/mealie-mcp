@@ -1,7 +1,8 @@
 """MCP tools for writing and refining Mealie recipes.
 
 The tool list is the security boundary: Claude can search, read, create, copy and edit recipes as the
-dedicated Mealie user, set a recipe's photo from a web address, add foods and units, and rename foods.
+dedicated Mealie user, set a recipe's photo from a web address, add foods, units and kitchen tools, and rename
+foods, categories, tags and kitchen tools.
 There is no delete tool and no generic HTTP tool.
 
 Every change Claude makes is recorded on the recipe's timeline as "Changed by Claude", with the previous
@@ -48,6 +49,11 @@ Instructions: one step each, listing the positions (1 = first ingredient) of the
 Categories and tags: prefer the household's existing ones (list_categories; tags on similar recipes). When
 nothing fits, propose a new one; create a category with create_category only after the user agrees. Rename a
 category or tag (rename_category, rename_tag) only when the user asks or agrees: it changes every recipe using it.
+
+Kitchen tools are the equipment a recipe needs (Mealie calls them tools), e.g. a slow cooker or a stick blender;
+"on hand" means the household has one. Give a recipe the existing ones it needs (list_kitchen_tools). Create one
+(create_kitchen_tool) or rename one or change whether it's on hand (update_kitchen_tool) only when the user asks
+or agrees.
 
 Editing: before update_recipe, show the user exactly what will change and wait for their go-ahead. Pass the
 version from your latest get_recipe; if the recipe changed since, read it again. To keep a step's links
@@ -148,6 +154,23 @@ def _find_image(obj: Any, depth: int = 0) -> str | None:
     return next((u for c in children if isinstance(c, (dict, list)) and (u := _find_image(c, depth + 1))), None)
 
 
+def _existing(label: str, items: list[dict[str, Any]], wanted: list[str], create: str) -> list[dict[str, Any]]:
+    """The items with these names (case-insensitive), without repeats; unknown names are refused, never created."""
+    by_name = {norm(i["name"]): i for i in items}
+    missing = [n for n in wanted if norm(n) not in by_name]
+    if missing:
+        raise MealieError(
+            f"Nothing saved. {label} not in Mealie: {', '.join(missing)}. Existing: "
+            f"{', '.join(sorted(i['name'] for i in items)) or 'none'}. Use one of those, or ask the user before {create}."
+        )
+    return list({by_name[norm(n)]["id"]: by_name[norm(n)] for n in wanted}.values())
+
+
+def _tool_view(tool: dict[str, Any], household: str | None) -> dict[str, Any]:
+    """A kitchen tool as the model sees it: on_hand means the user's household has one."""
+    return {"name": tool.get("name"), "on_hand": household in (tool.get("householdsWithTool") or [])}
+
+
 def _singular(name: str) -> str:
     """Rough singular form, only to catch "Sauce" vs "Sauces" duplicates."""
     n = norm(name)
@@ -193,7 +216,7 @@ def _snapshot(current: dict[str, Any], keys: list[str]) -> dict[str, Any]:
                   "ingredientReferences": s.get("ingredientReferences") or []} for s in v or []]
         elif k == "assets":
             v = [_asset(a) for a in v or []]
-        elif k in ("tags", "recipeCategory"):
+        elif k in ("tags", "recipeCategory", "tools"):
             v = [{"id": t.get("id"), "name": t.get("name"), "slug": t.get("slug")} for t in v or []]
         out[k] = v
     return out
@@ -220,6 +243,8 @@ def _readable(before: dict[str, Any]) -> dict[str, Any]:
             out["tags"] = [t.get("name") for t in v]
         elif k == "recipeCategory":
             out["categories"] = [t.get("name") for t in v]
+        elif k == "tools":
+            out["kitchen_tools"] = [t.get("name") for t in v]
         elif k == "notes":
             out["notes"] = v
         elif k == "assets":
@@ -287,6 +312,7 @@ class Recipes:
             "notes": [{"title": n.get("title", ""), "text": n.get("text", "")} for n in r.get("notes") or []],
             "categories": [c["name"] for c in r.get("recipeCategory") or []],
             "tags": [t["name"] for t in r.get("tags") or []],
+            "kitchen_tools": [t["name"] for t in r.get("tools") or []],
             "has_photo": bool(r.get("image")),
             "extra_photos": [self.asset_view(r, a) for a in r.get("assets") or []],
             "source_url": r.get("orgURL"),
@@ -337,20 +363,17 @@ class Recipes:
 
     async def categories(self, names: list[str]) -> list[dict[str, Any]]:
         """Existing categories by name (case-insensitive); unknown names are refused, never created here."""
-        existing = await self.mealie.categories()
-        by_name = {norm(c["name"]): c for c in existing}
         wanted = [n.strip() for n in names if n.strip()]
-        if not wanted:
-            if self.require_category:
-                raise MealieError("This household requires at least one category per recipe; see list_categories.")
-            return []
-        missing = [n for n in wanted if norm(n) not in by_name]
-        if missing:
-            raise MealieError(
-                f"Nothing saved. Categories not in Mealie: {', '.join(missing)}. Existing: "
-                f"{', '.join(sorted(c['name'] for c in existing))}. Use one of those, or ask the user before create_category."
-            )
-        return list({by_name[norm(n)]["id"]: by_name[norm(n)] for n in wanted}.values())
+        if not wanted and self.require_category:
+            raise MealieError("This household requires at least one category per recipe; see list_categories.")
+        return _existing("Categories", await self.mealie.categories(), wanted, "create_category")
+
+    async def kitchen_tools(self, names: list[str]) -> list[dict[str, Any]]:
+        """Existing kitchen tools by name; only id, name and slug are sent, because Mealie copies every field
+        given into the tool itself."""
+        found = _existing("Kitchen tools", await self.mealie.tools(), [n.strip() for n in names if n.strip()],
+                          "create_kitchen_tool")
+        return [{k: t.get(k) for k in ("id", "name", "slug")} for t in found]
 
     @staticmethod
     def steps(items: list[Step | str], refs: list[str]) -> list[dict[str, Any]]:
@@ -386,6 +409,7 @@ class Recipes:
         notes: list[Note] | None = None,
         tags: list[str] | None = None,
         categories: list[str] | None = None,
+        kitchen_tools: list[str] | None = None,
         source_url: str | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Translate tool arguments into a Mealie PATCH body (arguments left as None are untouched),
@@ -430,6 +454,8 @@ class Recipes:
             out["notes"] = [n.model_dump() for n in notes]
         if tags is not None:
             out["tags"] = [await self.mealie.tag(t.strip()) for t in tags if t.strip()]
+        if kitchen_tools is not None:
+            out["tools"] = await self.kitchen_tools(kitchen_tools)
         if source_url is not None:
             out["orgURL"] = source_url
         return out, warnings
@@ -482,6 +508,16 @@ class Recipes:
                         i[k] = full
                 restored.append(i)
             body["recipeIngredient"] = restored
+        # Saving a recipe also writes each listed tag/category/tool's name into it, so send their current names
+        # (a stored old name would undo a later rename).
+        for k, label, load in (("tags", "tag", self.mealie.tags), ("recipeCategory", "category", self.mealie.categories),
+                               ("tools", "kitchen tool", self.mealie.tools)):
+            if k in body:
+                now = {str(i["id"]): i for i in await load()}
+                gone = [i["name"] for i in body[k] if str(i.get("id")) not in now]
+                if gone:
+                    raise MealieError(f"Can't undo: the {label} '{gone[0]}' no longer exists in Mealie.")
+                body[k] = [{f: now[str(i["id"])].get(f) for f in ("id", "name", "slug")} for i in body[k]]
         return body
 
 
@@ -540,6 +576,14 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         return sorted(t["name"] for t in await mealie.tags())
 
     @server.tool(annotations=read_only)
+    async def list_kitchen_tools() -> list[dict[str, Any]]:
+        """All kitchen tools (equipment such as a slow cooker), with whether the household has one on hand and how
+        many recipes use it."""
+        household = (await mealie.me()).get("householdSlug")
+        return [{**_tool_view(t, household), "recipes": t.get("recipeCount", 0)}
+                for t in sorted(await mealie.tools(), key=lambda t: norm(t["name"]))]
+
+    @server.tool(annotations=read_only)
     async def get_recipe_history(slug: str, limit: int = 10) -> list[dict[str, Any]]:
         """Changes Claude made to this recipe, newest first, with what each one replaced. Use the event_id
         with undo_change."""
@@ -572,15 +616,17 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         notes: list[Note] | None = None,
         tags: list[str] | None = None,
         categories: list[str] | None = None,
+        kitchen_tools: list[str] | None = None,
         source_url: str | None = None,
     ) -> dict[str, Any]:
-        """Create a new recipe. categories: existing ones (list_categories; see the house guide).
+        """Create a new recipe. categories: existing ones (list_categories; see the house guide). kitchen_tools:
+        existing equipment it needs (list_kitchen_tools).
         Every unit and food must already exist (see match_ingredients); a plain string ingredient is saved as text
         only. Returns the saved recipe with its url."""
         body, _ = await recipes.fields(
             None, categories=categories or [], description=description, ingredients=ingredients, instructions=instructions,
             servings=servings, recipe_yield=recipe_yield, prep_minutes=prep_minutes, cook_minutes=cook_minutes,
-            total_minutes=total_minutes, notes=notes, tags=tags, source_url=source_url,
+            total_minutes=total_minutes, notes=notes, tags=tags, kitchen_tools=kitchen_tools, source_url=source_url,
         )  # resolved before anything is created, so a missing food or unit leaves nothing behind
         slug = await mealie.create(name)
         return await recipes.summary(await mealie.patch(slug, body))
@@ -608,16 +654,17 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         notes: list[Note] | None = None,
         tags: list[str] | None = None,
         categories: list[str] | None = None,
+        kitchen_tools: list[str] | None = None,
     ) -> dict[str, Any]:
         """Change a recipe in place, after the user has agreed to the change. version: from your latest
         get_recipe. change_summary: one line for the recipe's timeline, e.g. "Halved the chilli". Only the fields
-        given are changed; a list given (ingredients, instructions, notes, tags, categories) replaces the whole
+        given are changed; a list given (ingredients, instructions, notes, tags, categories, kitchen_tools) replaces the whole
         list, so send the complete new list. Undo with undo_change."""
         current = await recipes.check_version(slug, version)
         body, warnings = await recipes.fields(
             current, name=name, description=description, ingredients=ingredients, instructions=instructions,
             servings=servings, recipe_yield=recipe_yield, prep_minutes=prep_minutes, cook_minutes=cook_minutes,
-            total_minutes=total_minutes, notes=notes, tags=tags, categories=categories,
+            total_minutes=total_minutes, notes=notes, tags=tags, categories=categories, kitchen_tools=kitchen_tools,
         )
         if not body:
             raise MealieError("Nothing to change: pass at least one field.")
@@ -844,16 +891,23 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         category = await mealie.create_category(name.strip())
         return {"created_category": category.get("name")}
 
-    async def rename(kind: str, label: str, items: list[dict[str, Any]], name: str, new_name: str,
-                     user_confirmed_similar: bool) -> dict[str, Any]:
-        new_name = new_name.strip()
-        if not new_name:
-            raise MealieError("new_name is empty.")
+    def find(label: str, items: list[dict[str, Any]], name: str) -> dict[str, Any]:
         current = next((i for i in items if norm(i["name"]) == norm(name)), None)
         if current is None:
-            raise MealieError(f"No {label} named '{name}'. Existing: {', '.join(sorted(i['name'] for i in items))}.")
-        others = [i for i in items if i["id"] != current["id"]]
+            raise MealieError(f"No {label} named '{name}'. Existing: {', '.join(sorted(i['name'] for i in items)) or 'none'}.")
+        return current
+
+    def check_name(label: str, items: list[dict[str, Any]], current: dict[str, Any] | None, new_name: str,
+                   user_confirmed_similar: bool) -> str:
+        """Refuse an empty name, another item's name (Mealie can't hold two) or, unless the user agreed, a
+        singular/plural twin of another item."""
+        new_name = new_name.strip()
+        if not new_name:
+            raise MealieError("The name is empty.")
+        others = [i for i in items if current is None or i["id"] != current["id"]]
         if hit := next((i for i in others if norm(i["name"]) == norm(new_name)), None):
+            if current is None:
+                raise MealieError(f"The {label} '{hit['name']}' already exists.")
             raise MealieError(
                 f"A {label} named '{hit['name']}' already exists; renaming can't merge two. To combine them, move "
                 f"each recipe to '{hit['name']}' with update_recipe (ask the user first)."
@@ -861,9 +915,15 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         similar = next((i for i in others if _singular(i["name"]) == _singular(new_name)), None)
         if similar and not user_confirmed_similar:
             raise MealieError(
-                f"'{new_name}' looks like the existing {label} '{similar['name']}' (singular/plural). Ask the user; only "
-                f"if they want both, call again with user_confirmed_similar=true."
+                f"'{new_name}' looks like the existing {label} '{similar['name']}' (singular/plural). Ask the user whether "
+                f"to use '{similar['name']}'; only if they want both, call again with user_confirmed_similar=true."
             )
+        return new_name
+
+    async def rename(kind: str, label: str, items: list[dict[str, Any]], name: str, new_name: str,
+                     user_confirmed_similar: bool) -> dict[str, Any]:
+        current = find(label, items, name)
+        new_name = check_name(label, items, current, new_name, user_confirmed_similar)
         if current["name"] == new_name:
             return {"renamed": False, label: new_name}
         out = await mealie.rename_organizer(kind, current["id"], new_name)
@@ -881,6 +941,42 @@ def build_server(recipes: Recipes, house_guide: Path | None = None) -> MCPServer
         """Rename a tag, e.g. "Slowcooker" -> "Slow Cooker". Every recipe with it follows. Only when the user asks
         or agrees. Can't merge into another existing tag."""
         return await rename("tags", "tag", await mealie.tags(), name, new_name, user_confirmed_similar)
+
+    async def my_household() -> str:
+        household = (await mealie.me()).get("householdSlug")
+        if not household:
+            raise MealieError("Mealie didn't say which household this user is in, so 'on hand' can't be set.")
+        return household
+
+    @server.tool(annotations=adds)
+    async def create_kitchen_tool(name: str, on_hand: bool = False, user_confirmed_similar: bool = False) -> dict[str, Any]:
+        """Add a kitchen tool (equipment, e.g. "Stick Blender"), shared by every recipe. Only after the user has
+        agreed. on_hand: the household has one. If it's refused as similar to an existing one, ask the user; pass
+        user_confirmed_similar=true only if they want both."""
+        items = await mealie.tools()
+        new_name = check_name("kitchen tool", items, None, name, user_confirmed_similar)
+        household = await my_household()
+        tool = await mealie.save_tool(None, new_name, [household] if on_hand else [])
+        return {"created_kitchen_tool": _tool_view(tool, household)}
+
+    @server.tool(annotations=changes)
+    async def update_kitchen_tool(name: str, new_name: str | None = None, on_hand: bool | None = None,
+                                  user_confirmed_similar: bool = False) -> dict[str, Any]:
+        """Rename a kitchen tool (every recipe using it follows) and/or set whether the household has one on hand.
+        Only when the user asks or agrees. Can't merge into another existing tool. To undo, change it back."""
+        if new_name is None and on_hand is None:
+            raise MealieError("Give new_name, on_hand or both.")
+        items = await mealie.tools()
+        current = find("kitchen tool", items, name)
+        final = check_name("kitchen tool", items, current, new_name, user_confirmed_similar) if new_name else current["name"]
+        household = await my_household()
+        households = list(current.get("householdsWithTool") or [])  # other households keep theirs
+        if on_hand is not None:
+            households = [h for h in households if h != household] + ([household] if on_hand else [])
+        if final == current["name"] and sorted(households) == sorted(current.get("householdsWithTool") or []):
+            return {"changed": False, "kitchen_tool": _tool_view(current, household)}
+        tool = await mealie.save_tool(current["id"], final, households)
+        return {"changed": True, "was": _tool_view(current, household), "kitchen_tool": _tool_view(tool, household)}
 
     @server.tool(annotations=adds)
     async def create_unit(name: str, abbreviation: str | None = None, plural_name: str | None = None,

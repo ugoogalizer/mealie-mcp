@@ -201,6 +201,19 @@ class Mealie:
         self._cache.pop(f"/api/organizers/{kind}", None)
         return await self._request("PUT", f"/api/organizers/{kind}/{item_id}", json={"name": name})
 
+    async def tools(self) -> list[dict[str, Any]]:
+        """Kitchen tools (Mealie's "tools": equipment such as a slow cooker); shared by the group."""
+        return await self._all("/api/organizers/tools")
+
+    async def save_tool(self, tool_id: str | None, name: str, households: list[str]) -> dict[str, Any]:
+        """Create (tool_id None) or update a kitchen tool. households: slugs of the households that have it on
+        hand; Mealie replaces the whole list, so pass the current one when only renaming."""
+        self._cache.pop("/api/organizers/tools", None)
+        body = {"name": name, "householdsWithTool": households}
+        if tool_id is None:
+            return await self._request("POST", "/api/organizers/tools", json=body)
+        return await self._request("PUT", f"/api/organizers/tools/{tool_id}", json=body)
+
     async def create_unit(self, body: dict[str, Any]) -> dict[str, Any]:
         self._cache.pop("/api/units", None)
         return await self._request("POST", "/api/units", json=body)

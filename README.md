@@ -19,8 +19,9 @@ The tool list is the security boundary: nothing can be permanently deleted (remo
 | `match_ingredients` | Check food and unit names against Mealie; exact match or close candidates |
 | `get_house_guide` | The household's conventions (from `HOUSE_GUIDE_FILE`) |
 | `list_categories` / `list_tags` | The recipe categories / tags |
+| `list_kitchen_tools` | Kitchen tools (Mealie's "tools": equipment), whether the household has each on hand, and how many recipes use it |
 | `get_recipe_history` | Changes Claude made to a recipe, with what each one replaced |
-| `create_recipe` | New recipe: structured ingredients (quantity, unit, food, note, section), steps linked to their ingredients, times, notes, tags |
+| `create_recipe` | New recipe: structured ingredients (quantity, unit, food, note, section), steps linked to their ingredients, times, notes, tags, categories, kitchen tools |
 | `update_recipe` | Edit a recipe in place |
 | `copy_recipe` | Duplicate a recipe under a new name (for a separate variant) |
 | `add_recipe_photo` | Add an extra photo (a recipe asset) that Mealie downloads from a URL; returns an embed snippet for a step |
@@ -31,6 +32,8 @@ The tool list is the security boundary: nothing can be permanently deleted (remo
 | `undo_change` | Reverse one change from the history, exactly (text and photo) |
 | `create_category` | Add a recipe category (meant to need the user's agreement) |
 | `rename_category` / `rename_tag` | Rename one; every recipe using it follows. Refuses to merge into an existing one |
+| `create_kitchen_tool` | Add a kitchen tool, optionally on hand (meant to need the user's agreement) |
+| `update_kitchen_tool` | Rename a kitchen tool and/or set whether the household has it on hand |
 | `create_food` | Add a food |
 | `update_food` | Rename a food or add aliases; a renamed food keeps its old name as an alias |
 | `create_unit` | Add a unit (meant to need the user's approval: set it to "Needs approval" in the client) |
@@ -44,6 +47,13 @@ editing keeps those links for every ingredient whose `id` is passed back.
 ones go through `create_category`, which asks the model to check with the user before adding a singular/plural
 twin of an existing one; `rename_category` does the same check. With `REQUIRE_CATEGORY=true`, every recipe needs at least one: creating without one or
 removing the last one is refused, and editing a recipe without one returns a reminder.
+
+**Kitchen tools.** Mealie's "tools" are the equipment a recipe needs (a slow cooker, an ice cream maker). They
+are shared by the whole Mealie group, and each household marks the ones it has "on hand"; `on_hand` here means the
+household of the server's Mealie user, and changing it leaves other households' marks alone. A recipe's
+`kitchen_tools` only accepts existing tools (unknown names are refused, listing the existing ones); new ones go
+through `create_kitchen_tool`, with the same singular/plural check as categories. Renames keep every recipe and
+every household's mark. There is no delete; Mealie's own UI can delete or merge tools.
 
 **Extra photos.** Mealie has one main photo per recipe; further photos are stored as recipe assets, which Mealie
 shows as a list of attachments (an image appears inside a step only if its `<img>` snippet is in the step's text).
